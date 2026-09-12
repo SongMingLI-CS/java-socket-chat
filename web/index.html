@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Chat · 玻璃聊天室</title>
+    <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+    <!-- ============ 毛玻璃背景光斑 ============ -->
+    <div class="bg" aria-hidden="true">
+        <span class="blob b1"></span>
+        <span class="blob b2"></span>
+        <span class="blob b3"></span>
+        <span class="blob b4"></span>
+    </div>
+
+    <!-- ============ 登录 / 注册 ============ -->
+    <div id="auth-screen" class="auth-screen">
+        <div class="glass auth-card">
+            <div class="auth-brand">
+                <div class="logo">💬</div>
+                <h1>Chat</h1>
+                <p>即时通讯 · 玻璃风格</p>
+            </div>
+            <div class="seg">
+                <button id="tab-login" class="seg-btn active" type="button">登录</button>
+                <button id="tab-register" class="seg-btn" type="button">注册</button>
+            </div>
+            <form id="auth-form" autocomplete="off">
+                <div class="field hidden" id="field-nickname">
+                    <label>昵称</label>
+                    <input id="in-nickname" type="text" placeholder="给自己起个昵称" maxlength="20">
+                </div>
+                <div class="field">
+                    <label>QQ 号</label>
+                    <input id="in-qq" type="text" placeholder="输入账号" maxlength="20">
+                </div>
+                <div class="field">
+                    <label>密码</label>
+                    <input id="in-password" type="password" placeholder="输入密码" maxlength="64">
+                </div>
+                <label class="remember">
+                    <input id="in-remember" type="checkbox" checked>
+                    <span>记住我（下次免密进入）</span>
+                </label>
+                <button type="submit" id="btn-submit" class="btn-primary">登 录</button>
+                <div id="auth-msg" class="auth-msg"></div>
+            </form>
+        </div>
+    </div>
+
+    <!-- ============ 主界面 ============ -->
+    <div id="app" class="app hidden">
+        <aside class="glass sidebar">
+            <div class="me">
+                <div class="avatar" id="me-avatar">?</div>
+                <div class="me-info">
+                    <div class="me-name" id="me-name">—</div>
+                    <div class="me-qq" id="me-qq">—</div>
+                </div>
+                <button id="btn-profile" class="icon-btn" title="编辑资料">✎</button>
+                <button id="btn-logout" class="icon-btn" title="退出登录">⏻</button>
+            </div>
+
+            <div class="nav">
+                <button id="nav-chat" class="nav-btn active" type="button">
+                    会话 <span id="nav-chat-badge" class="nav-badge hidden"></span>
+                </button>
+                <button id="nav-friends" class="nav-btn" type="button">好友</button>
+                <button id="nav-requests" class="nav-btn" type="button">
+                    申请 <span id="nav-requests-badge" class="nav-badge hidden"></span>
+                </button>
+                <button id="nav-groups" class="nav-btn" type="button">群</button>
+                <button id="btn-add" class="nav-btn nav-add" type="button" title="加好友 / 发起会话">＋</button>
+            </div>
+
+            <div class="search-wrap">
+                <input id="search" type="text" placeholder="搜索用户昵称 / QQ（回车搜索）">
+            </div>
+
+            <div id="list-status" class="list-status hidden"></div>
+            <ul id="list" class="list"></ul>
+
+            <div class="conn" id="conn"><span class="c-dot"></span><span id="conn-text">未连接</span></div>
+        </aside>
+
+        <main class="glass chat">
+            <header class="chat-head">
+                <div class="peer-avatar" id="peer-avatar">?</div>
+                <div class="peer-titles">
+                    <div class="peer-name" id="peer-name">选择一个会话</div>
+                    <div class="peer-sub" id="peer-sub"></div>
+                </div>
+                <button id="btn-pin" class="icon-btn hidden" title="置顶 / 取消置顶" type="button">📌</button>
+                <button id="btn-clear-chat" class="icon-btn hidden" title="删除会话（不删对方消息）" type="button">🗑</button>
+            </header>
+
+            <div id="messages" class="messages">
+                <div class="empty-tip" id="empty-tip">
+                    🪟 选择左侧会话开始聊天<br>「＋」可添加好友或发起会话
+                </div>
+            </div>
+
+            <footer class="composer">
+                <textarea id="input" placeholder="输入消息，Enter 发送，Shift+Enter 换行" rows="1"></textarea>
+                <button id="btn-send" class="btn-send" disabled>发送</button>
+            </footer>
+        </main>
+    </div>
+
+    <!-- ============ 加好友 / 发起会话 弹窗 ============ -->
+    <div id="modal" class="modal hidden">
+        <div class="glass modal-card">
+            <div class="modal-head">
+                <span id="modal-title">操作</span>
+                <button id="modal-close" class="icon-btn" type="button">✕</button>
+            </div>
+            <div class="seg seg-sm">
+                <button id="m-add" class="seg-btn active" type="button">添加好友</button>
+                <button id="m-chat" class="seg-btn" type="button">发起会话</button>
+            </div>
+            <form id="modal-form" autocomplete="off">
+                <div class="field">
+                    <label>对方 QQ 号</label>
+                    <input id="modal-input" type="text" placeholder="输入对方 QQ 号" maxlength="20">
+                </div>
+                <button type="submit" id="modal-submit" class="btn-primary">确 定</button>
+            </form>
+            <div id="modal-msg" class="auth-msg"></div>
+        </div>
+    </div>
+
+    <!-- ============ 编辑资料 弹窗 ============ -->
+    <div id="modal-profile" class="modal hidden">
+        <div class="glass modal-card">
+            <div class="modal-head">
+                <span>编辑资料</span>
+                <button id="p-close" class="icon-btn" type="button">✕</button>
+            </div>
+            <form id="profile-form" autocomplete="off">
+                <div class="field">
+                    <label>昵称</label>
+                    <input id="p-nickname" type="text" maxlength="50" placeholder="昵称">
+                </div>
+                <div class="field">
+                    <label>个性签名</label>
+                    <input id="p-signature" type="text" maxlength="255" placeholder="说点什么">
+                </div>
+                <div class="field">
+                    <label>头像地址</label>
+                    <input id="p-avatar" type="text" maxlength="255" placeholder="https://...">
+                </div>
+                <button type="submit" class="btn-primary">保 存</button>
+            </form>
+            <div id="profile-msg" class="auth-msg"></div>
+        </div>
+    </div>
+
+    <!-- ============ 创建群 弹窗 ============ -->
+    <div id="modal-group" class="modal hidden">
+        <div class="glass modal-card">
+            <div class="modal-head">
+                <span>创建群聊</span>
+                <button id="g-close" class="icon-btn" type="button">✕</button>
+            </div>
+            <form id="group-form" autocomplete="off">
+                <div class="field">
+                    <label>群名称</label>
+                    <input id="g-name" type="text" maxlength="50" placeholder="给群起个名字">
+                </div>
+                <div class="field">
+                    <label>邀请成员（QQ 号，逗号分隔，可留空）</label>
+                    <input id="g-members" type="text" placeholder="10002,10003">
+                </div>
+                <button type="submit" class="btn-primary">创 建</button>
+            </form>
+            <div id="group-msg" class="auth-msg"></div>
+        </div>
+    </div>
+
+    <!-- ============ Toast ============ -->
+    <div id="toast" class="toast hidden"></div>
+
+    <script src="js/app.js"></script>
+</body>
+</html>
+
