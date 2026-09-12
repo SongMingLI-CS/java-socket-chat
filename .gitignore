@@ -1,6 +1,32 @@
 # Compiled class file
 *.class
 
+# Maven build output
+target/
+!.mvn/wrapper/maven-wrapper.jar
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.settings/
+.classpath
+.project
+nbproject/private/
+
+# ===== 本地配置与密钥（切勿提交）=====
+# 真实数据库口令等敏感配置只允许存在于本地 config/*.properties
+/config/*.properties
+!/config/*.properties.example
+*.local
+*.secret
+
+# 运行期产物
+logs/
+*.pid
+
 # Log file
 *.log
 

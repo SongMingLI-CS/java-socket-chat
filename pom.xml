@@ -1,0 +1,185 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>com.chat</groupId>
+    <artifactId>java-socket-chat</artifactId>
+    <version>1.3.0</version>
+    <packaging>jar</packaging>
+
+    <name>java-socket-chat</name>
+    <description>高度模仿 QQ 的 Java Socket (TCP) + WebSocket 即时通讯项目</description>
+
+    <properties>
+        <!-- 使用 release 11，保证生成的字节码兼容 Java 11 及以上运行时 -->
+        <maven.compiler.release>11</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
+
+        <mysql.version>8.0.33</mysql.version>
+        <gson.version>2.10.1</gson.version>
+        <websocket.version>1.5.4</websocket.version>
+        <slf4j.version>2.0.13</slf4j.version>
+        <junit.version>5.10.5</junit.version>
+
+        <surefire.version>3.2.5</surefire.version>
+        <jar.plugin.version>3.4.1</jar.plugin.version>
+        <assembly.plugin.version>3.7.1</assembly.plugin.version>
+        <compiler.plugin.version>3.13.0</compiler.plugin.version>
+
+        <!-- 集成测试使用的独立数据库，避免污染业务库 -->
+        <it.db.name>chat_system_test</it.db.name>
+    </properties>
+
+    <dependencies>
+        <!-- MySQL JDBC 驱动 (Connector/J 8.0) -->
+        <dependency>
+            <groupId>com.mysql</groupId>
+            <artifactId>mysql-connector-j</artifactId>
+            <version>${mysql.version}</version>
+        </dependency>
+
+        <!-- Gson: JSON 序列化/反序列化（协议编解码、结构化载荷解析） -->
+        <dependency>
+            <groupId>com.google.code.gson</groupId>
+            <artifactId>gson</artifactId>
+            <version>${gson.version}</version>
+        </dependency>
+
+        <!-- Java-WebSocket: 浏览器 WebSocket 接入层 -->
+        <dependency>
+            <groupId>org.java-websocket</groupId>
+            <artifactId>Java-WebSocket</artifactId>
+            <version>${websocket.version}</version>
+        </dependency>
+
+        <!--
+            SLF4J → java.util.logging 桥接。
+            Java-WebSocket 内部通过 SLF4J 打日志；若不提供 provider，
+            运行时会打印「SLF4J: No SLF4J providers were found.」并且
+            该库的所有内部诊断信息被静默丢弃（连接握手中的问题将无从排查）。
+            引入 jdk14 provider 后，第三方库日志与项目日志统一汇入 java.util.logging，
+            格式与级别控制完全一致。
+        -->
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-jdk14</artifactId>
+            <version>${slf4j.version}</version>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+            <version>${slf4j.version}</version>
+        </dependency>
+
+        <!-- 测试：JUnit 5（Jupiter） -->
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>${junit.version}</version>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <finalName>java-socket-chat</finalName>
+        <plugins>
+            <!--
+                把根目录的 web/ 前端资源复制进 target/classes/web/。
+                这样做的目的：开发时依然编辑根目录 web/（改完刷新浏览器即可见效），
+                而 java -jar 部署时胖包内自带一份前端，无需额外携带目录
+                （StaticFileServer 会在文件系统找不到时回退到 classpath）。
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-resources-plugin</artifactId>
+                <version>3.3.1</version>
+                <executions>
+                    <execution>
+                        <id>copy-web-assets</id>
+                        <phase>process-resources</phase>
+                        <goals>
+                            <goal>copy-resources</goal>
+                        </goals>
+                        <configuration>
+                            <outputDirectory>${project.build.outputDirectory}/web</outputDirectory>
+                            <resources>
+                                <resource>
+                                    <directory>web</directory>
+                                    <filtering>false</filtering>
+                                </resource>
+                            </resources>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>${compiler.plugin.version}</version>
+                <configuration>
+                    <release>${maven.compiler.release}</release>
+                    <encoding>UTF-8</encoding>
+                </configuration>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>${surefire.version}</version>
+                <configuration>
+                    <!-- 集成测试统一指向独立库，杜绝误改业务数据 -->
+                    <systemPropertyVariables>
+                        <chat.db.url>jdbc:mysql://localhost:3306/${it.db.name}?useUnicode=true&amp;characterEncoding=utf8&amp;useSSL=false&amp;serverTimezone=Asia/Shanghai&amp;allowPublicKeyRetrieval=true</chat.db.url>
+                        <!-- 测试中会高频发消息，放宽限流阈值避免误判 -->
+                        <chat.server.rateLimit.maxMessagesPerWindow>100000</chat.server.rateLimit.maxMessagesPerWindow>
+                        <chat.server.rateLimit.windowSeconds>60</chat.server.rateLimit.windowSeconds>
+                    </systemPropertyVariables>
+                </configuration>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <version>${jar.plugin.version}</version>
+                <configuration>
+                    <archive>
+                        <manifest>
+                            <mainClass>com.chat.server.ServerMain</mainClass>
+                        </manifest>
+                    </archive>
+                </configuration>
+            </plugin>
+
+            <!-- 生成可直接运行的胖包: target/java-socket-chat-jar-with-dependencies.jar -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-assembly-plugin</artifactId>
+                <version>${assembly.plugin.version}</version>
+                <configuration>
+                    <archive>
+                        <manifest>
+                            <mainClass>com.chat.server.ServerMain</mainClass>
+                        </manifest>
+                    </archive>
+                    <descriptorRefs>
+                        <descriptorRef>jar-with-dependencies</descriptorRef>
+                    </descriptorRefs>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>make-assembly</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>single</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>

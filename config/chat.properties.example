@@ -1,0 +1,66 @@
+# ============================================================
+# 仿 QQ 即时通讯系统 —— 运行配置样例
+#
+# 使用方式：
+#   1. 复制本文件为 config/chat.properties
+#   2. 按实际环境填写数据库账号口令
+#   3. 该文件已被 .gitignore 忽略，不会进入版本库
+#
+# 配置优先级（高 → 低）：
+#   命令行 -Dchat.db.password=xxx  >  环境变量 CHAT_DB_PASSWORD  >  本文件  >  内置默认值
+# ============================================================
+
+# ---------- 数据库 ----------
+# 连接串：库名可自定义；若目标库不存在，启动时会自动 CREATE DATABASE
+chat.db.url=jdbc:mysql://localhost:3306/chat_system?useUnicode=true&characterEncoding=utf8&useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true
+chat.db.user=root
+# 必填：请在本地 config/chat.properties 中填写真实口令
+chat.db.password=
+# 连接池最大连接数
+chat.db.pool.maxSize=10
+# 从池中借连接的最长等待时间（毫秒）
+chat.db.pool.borrowTimeoutMs=5000
+# 空闲连接保活检测间隔（秒），<=0 表示关闭
+chat.db.pool.idleCheckSeconds=60
+
+# ---------- 服务端口 ----------
+# 原生 Socket（Java 对象序列化协议）监听端口
+chat.server.socket.port=18088
+# 浏览器 WebSocket（JSON 协议）监听端口
+chat.server.ws.port=18089
+# 内置静态资源服务端口（提供 web/ 前端页面）
+chat.server.http.port=8090
+# 前端资源目录（相对或绝对路径）
+chat.server.web.root=web
+# 是否启用内置静态资源服务（生产环境建议关闭，交由 Nginx 托管）
+chat.server.http.enabled=true
+
+# ---------- 网络健壮性 ----------
+# 读空闲超时（秒）：超过该时间未收到任何消息则判定掉线并释放线程
+chat.server.socket.readTimeoutSeconds=120
+# 客户端心跳间隔（秒），会下发给前端
+chat.server.heartbeatIntervalSeconds=25
+# 单连接每窗口最大消息数（简单限流）
+chat.server.rateLimit.maxMessagesPerWindow=60
+# 限流窗口长度（秒）
+chat.server.rateLimit.windowSeconds=10
+
+# ---------- 安全 ----------
+# 登录令牌有效期（小时），滑动续期
+chat.security.tokenTtlHours=168
+# 允许的 WebSocket Origin 白名单，英文逗号分隔；留空表示不校验（仅开发环境）
+chat.security.allowedOrigins=http://localhost:8090,http://127.0.0.1:8090
+# 密码最小长度
+chat.security.passwordMinLength=6
+
+# ---------- 日志 ----------
+# 日志级别：OFF/SEVERE/WARNING/INFO/CONFIG/FINE/FINER/FINEST
+chat.log.level=INFO
+
+# ---------- 后台维护任务 ----------
+# 是否启用聊天记录冷归档（把已读且超期的消息搬入 messages_archive，保持主表轻量）
+chat.maintenance.archiveEnabled=true
+# 归档阈值（天）：早于该天数且已读的消息才会被归档
+chat.maintenance.archiveAfterDays=30
+# 单批归档条数上限（避免一次锁住过多行）
+chat.maintenance.archiveBatchLimit=500
