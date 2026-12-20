@@ -10,11 +10,12 @@ import time
 from buildchat import w
 from isolated import db
 from playwright.sync_api import sync_playwright
-from run_local import Server
+from run_local import Server, jar
 
 
 def main():
     out = {
+        "jar_sha256": hashlib.sha256(jar.read_bytes()).hexdigest(),
         "scope": "one loopback Java process, disposable MySQL, Chrome; no throughput claim",
         "friends": [],
         "groups": [],
@@ -128,6 +129,12 @@ def main():
                     len(t),
                     flush=True,
                 )
+            # Login and 3 x (one warm-up + nine measured requests) use 31
+            # of the default 60 frames in 10 s. Start fan-out in a fresh
+            # window. Never raise the limit or retry a rejected send.
+            pause = time.monotonic()
+            time.sleep(10.25)
+            out["unmeasured_pause_seconds"] = round(time.monotonic() - pause, 3)
             sql("INSERT INTO chat_groups(name,owner_id) VALUES ('小组','test_000')")
             sql("INSERT INTO group_members(group_id,qq_id) VALUES(1,'test_000')")
             previous = 0
@@ -154,10 +161,17 @@ def main():
                   for(let rep=0;rep<3;rep++){
                     const samples=[];
                     for(let n=0;n<6;n++){
+                      bench.checkpoint={size,rep,n};
                       const tag=crypto.randomUUID(),peers=[];
                       bench.arrivals.set(tag,peers);
                       const start=performance.now();
-                      const ack=await bench.sockets[0].request('GROUP_CHAT','群内同步 '+size+' '+rep+' '+n,tag,'1');
+                      let ack;
+                      try {
+                        ack=await bench.sockets[0].request('GROUP_CHAT','群内同步 '+size+' '+rep+' '+n,tag,'1');
+                      } catch(e) {
+                        bench.checkpoint.code=/^[A-Z_]{1,32}$/.test(e.code) ? e.code : 'UNKNOWN';
+                        throw e;
+                      }
                       const ackAt=performance.now();
                       while(peers.length<size && performance.now()-start<6000)await wait(3);
                       if(peers.length!==size || new Set(peers.map(v=>v[0])).size!==size ||
@@ -243,6 +257,12 @@ def main():
                         )
                         if reason in str(e)
                     ]
+                )
+            if "page" in locals() and not page.is_closed():
+                print(
+                    "checkpoint",
+                    page.evaluate("()=>window.bench?.checkpoint??null"),
+                    flush=True,
                 )
             s.show()
             sys.exit(1)

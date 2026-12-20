@@ -2,7 +2,11 @@
 
 ## 范围
 
-脚本面向 Windows。使用已安装的 Python 3.10+、JDK 11+、MySQL 8.0 的 `mysqld.exe`、`mysql.exe`、`mysqladmin.exe`，恢复演练还使用同目录的 `mysqldump.exe`。构建需要 Maven 3.9，浏览器组需要 Python Playwright 和 Chrome，前端模型测试需要 Node 22+。只用临时数据和进程，脚本不安装软件，不操作 Windows 服务。MySQL 默认目录可用 `CHAT_LAB_MYSQL_BIN` 指定。
+脚本面向 Windows。使用已安装的 Python 3.10+、JDK 11+、MySQL 8.0 的 `mysqld.exe`、`mysql.exe`、`mysqladmin.exe`，恢复演练还使用同目录的 `mysqldump.exe` 和 `mysqlbinlog.exe`。构建需要 Maven 3.9，浏览器组需要 Python Playwright 和 Chrome，前端模型测试需要 Node 22+。只用临时数据和进程，脚本不安装软件，不操作 Windows 服务。额外实验的依赖按组准备在独立目录。
+
+- `mobile.py` 使用本机 Chrome、Edge 和与 Python Playwright 版本一致的 Firefox、WebKit。设置 `PLAYWRIGHT_BROWSERS_PATH` 指向已有引擎缓存。可显式选择引擎，缺少所选引擎会返回失败。
+- `tls.py` 需要 Node、Python 的 `aiohttp` 与 `cryptography`。`mixed.py` 需要 `psutil`。`capacity.py`、`rejoin.py`、`inbox.py`、`history_window.py` 和 `incremental.py` 使用 `aiohttp` 与 `psutil`。恢复测试需要能短时运行两个回环数据库，备份只在内存中处理。
+- 使用与正常运行相同的 JAR。编译或切换 JDK 前先等上一组执行完毕。整个过程无需真实账号、域名证书或业务库。MySQL 默认目录可用 `CHAT_LAB_MYSQL_BIN` 指定。
 
 每次调用在系统临时目录下创建独立的 `qingyu-*` 工作目录。可把 `CHAT_LAB_OUTPUT` 指向已存在的专用输出目录。脚本打印的 `Results` 路径包含结果 JSON、脱敏构建摘要、应用诊断或合成场景截图。临时 MySQL 的数据和初始化文件在正常退出时清理。请勿把此目录用作长期存储。异常终止后先核实本次进程与独立目录，再做清理。
 
@@ -18,33 +22,71 @@ python -B .\tools\lab\isolated.py
 if ($LASTEXITCODE) { throw 'Java 构建或测试未通过' }
 node --test .\tests\browser-model.test.mjs
 if ($LASTEXITCODE) { throw '浏览器模型未通过' }
-foreach ($suite in 'migration_flow','restore','readiness','flow','recovery','faults','interop','showcase','lifecycle','extended','scale') {
+foreach ($suite in 'migration_flow','restore','readiness','flow','recovery','faults','interop','showcase','lifecycle','extended','stream','roster','roster_limits','history_window','cache_flow','mobile','tls','scale','mixed','inbox','incremental','archive_cycle','rejoin') {
     python -B ".\tools\lab\$suite.py"
     if ($LASTEXITCODE) { throw "$suite 未通过" }
 }
 .\tools\start-local.cmd --check
 if ($LASTEXITCODE) { throw '双窗口体验未通过' }
+.\tools\start-group.cmd --check
+if ($LASTEXITCODE) { throw '三窗口群聊未通过' }
 .\tools\start-local.cmd --empty --check
 if ($LASTEXITCODE) { throw '空白体验未通过' }
 ```
 
-启动其他组前先等待 Maven 完成。不要在 JAR 重建期间对同一路径运行旧实例。所有浏览器组从包内读取页面。只验证代码中的计数与断言，不用一个通过标志代替对原始计数的核对。网页响应暂时被保留或跳过的用例使用浏览器里的测试钩子，真实数据库语句仍在本次隔离实例执行。`scale.py` 与 `extended.py` 涉及计时，建议分开执行，避开并行构建和其他负载。
+启动其他组前先等待 Maven 完成。隔离构建入口仅对 Maven 与它派生的测试 JVM 指定 `-Xms32m -Xmx512m -XX:ActiveProcessorCount=4`，防止在共享电脑上按整机容量同时分配多个初始堆。该设置不传给独立启动的聊天服务，持续负载需按实际 JVM 参数单列。不要在 JAR 重建期间对同一路径运行旧实例。所有浏览器组从包内读取页面。只验证代码中的计数与断言，不用一个通过标志代替对原始计数的核对。网页响应暂时被保留或跳过的用例使用浏览器里的测试钩子，真实数据库语句仍在本次隔离实例执行。`scale.py` 与 `extended.py` 涉及计时，建议分开执行，避开并行构建和其他负载。
 
 | 脚本 | 核对内容 |
 |---|---|
 | `isolated.py` | Maven verify、真实 MySQL、DAO、TCP、WS、登录轮换、慢端、队列与连接池。`check` 参数只检查临时数据库 |
 | `migration_flow.py` | 空库、V10 升级、并发与断点、索引与摘要、冷热表、好友和群数据、端口与配置失败 |
-| `restore.py` | 备份合成 V10，恢复到空库后独立升级，对比 V14 逻辑备份和再次恢复的行集、回执与自增位置。备份只在内存中处理 |
+| `restore.py` | 备份合成 V10，恢复到空库后独立升级，对比 V18 逻辑备份和再次恢复的行集、回执与自增位置。备份只在内存中处理 |
 | `readiness.py` | 在临时副本去掉一个处理器、网页脚本或迁移文件，检查程序拒绝就绪。独立 CRUD 账号实测校验、注册、审批与发送 |
 | `flow.py` | 两个浏览器上下文，从注册、好友、私群聊天到隐藏、恢复、搜索与退出 |
 | `recovery.py` | 刷新后核对发送与建群结果，确认没有额外写入，确认编号仍可找回 |
 | `faults.py` | 受控触发器使登录、撤销、好友、群成员或回执写入失败，验证事务、重试与重启 |
-| `interop.py` | 原生客户端管道输入与浏览器互发、JSON 字面量、命令行退出、资格查询中断和迟到摘要 |
+| `interop.py` | 原生客户端管道输入与浏览器互发、JSON 字面量、命令行退出、资格查询中断、迟到摘要、成员命令、他人操作号隔离及名单冲突 |
 | `showcase.py` | 真实交互搭配预置合成历史，检查五档浏览器视口、深色、快捷键、选人和引用，生成示例截图 |
 | `lifecycle.py` | 用隔离事务延迟写入，分别检验充足和过短的排空预算，再启动并核对消息与回执 |
 | `extended.py` | 私群同号、错序、重复、71 条离线加 1 条实时、角标和滚动、超时、撤权、跨标签恢复 |
-| `scale.py` | 0/16/128 好友的请求与语句数、2/8/16/50 个在线接收端的确认和在线推送样本。需开启 MySQL performance_schema |
-| `demo.py` | 双会话临时体验或空白库。`--check` 运行自检 |
+| `stream.py` | 连续私聊期间依次延迟列表回复、已读确认。逐轮检查侧栏摘要、未读数与库内行号，核实当前会话读到新消息时其他会话仍能更新 |
+| `scale.py` | 0/16/128 好友的请求与语句数、2/8/16/50 个在线接收端的确认和在线推送样本。好友与群发测量之间额外等待 10.25 秒，使同一连接进入新限流窗口，等待不计入请求延迟，遇拒绝直接失败。需开启 MySQL performance_schema |
+| `demo.py` | 双会话、三人群聊或空白库。`--check` 运行自检 |
+| `roster.py` | 三窗口实测，邀请回执丢失与刷新、撤权清除、重入、旧消息禁查、删除好友与重新申请 |
+| `roster_limits.py` | 50 人名单过滤、确认时失去好友关系、最后一个名额与禁超员、旧兼容开关在重启后恢复默认 |
+| `history_window.py` | 10 万条冷热记录，其中 1 万条群历史。首屏、取消跳转、明确已读、双向翻页逐条核对 |
+| `cache_flow.py` | 切换十个会话，比较近期窗口与已淘汰窗口的补拉次数，核对草稿、未读、新消息以及刷新后的可见行集 |
+| `mobile.py` | 合成中文组词事件、触屏、低高度和横竖屏、断线及暗色，Chromium 另做冻结和缩放。并未连接手机 |
+| `tls.py` | 临时 CA、回环代理、HTTPS 页面与 WSS、来源约束与认证预算，见下方范围 |
+| `mixed.py` | 同浏览器 12 个协议客户端，4 个并发群发送者和 2 个私聊发送者，逐条核对历史、阅读和重复请求 |
+| `incremental.py` | V14 快照恢复、迁移断点、V18 变更及归档、受控 ROW 增量恢复。逐表及自增对账，老库回退演练 |
+| `rejoin.py` | 单 JVM 200 连接、50 人群。满员时用单条 TCP 连接发送一次正常的 WebSocket 升级请求，避免 HTTP 客户端自动重试。核对第 201 个连接被拒、服务端 wsCapacityRejected 为 1、等待握手为 0、在线为 200，并复核在场用户。30 人断线期间移出再邀请一名成员，恢复后核对 50 份历史。仅终止本次 JVM，重新启动并验证在线状态及回执 |
+| `inbox.py` | 128 位好友、4 段旧私聊、1/8/32 个 50 人群，最多 10 万行。按独立逐行计算结果核对收件箱、未读、隐藏和免打扰，并记录三类列表请求的查询次数与耗时。含登录共 64 个请求，在第 43 个回复后、32 群档造数前等待 10.25 秒，等待不计入请求时延。不放宽默认限额，拒绝直接失败 |
+| `archive_cycle.py` | 5 秒周期和每批 3 行。临时触发器阻断第一批删除，检查事务回滚。随后追加已读、检查六个周期的积压、最老年龄及冷热表，最后运行完整对账 |
+| `capacity.py` | 200 连接持续负载、10 万条合成历史、50 人群、确认与实时收件集合及归档、停机排空和库审计 |
+
+### 持续负载与恢复单独执行
+
+下列样本使用 Windows 回环网络，一次执行一条。每条运行会重新创建独立数据库。建议在无其他高负载任务时采样，留足本地临时空间和连续供电时间。
+
+```powershell
+python -B .\tools\lab\capacity.py --seconds 900
+python -B .\tools\lab\capacity.py --seconds 300 --archive 10
+python -B .\tools\lab\capacity.py --seconds 7350 --archive 3600
+python -B .\tools\lab\rejoin.py
+```
+
+- `--seconds` 是目标负载秒数（10–14400），另加启动、分批登录、结束补拉和审计时间。按默认限流每组最多 52 人，每组起始时间相隔至少 62 秒。一台机上的客户端共享回环来源，不以瞬间登录 200 人为目标。`--fast` 仅供调试，它会放宽本次回环来源限额。正式样本请勿使用。
+- 先在独立库完成迁移和造数，确认行数后才启动计时任务。热表 8 万、冷表 2 万，9 万条私信、1 万条群消息。每轮 4 封私信，每两轮群发 1 次，8 人分别请求心跳、会话、群列表，另有 2 页历史和 1 次好友列表。每 60 轮 50 人同时查会话。以每秒一轮为目标，等待本轮完成再执行下一轮。用 `lag_ms` 和 `tick_ms` 判断有无积压，不应用配置速率冒充实际吞吐。
+- `--archive 0` 禁用归档。非零表示启用并设置本实验批次间隔。只有 7000 条较老私聊符合条件，每批上限 500。10 秒模拟清空积压，3600 秒看正常周期。两者结论分开。应用流量每两秒、进程资源每十轮抽样，采样峰值可能低于瞬时峰值。客户端确认、首位接收、末位接收和最终历史一致性分别计量。steady_completed 将登录、就绪心跳、收尾补拉与稳定段分开。intervals 按每 60 轮和最后不足 60 轮分段。mysql_rss 合计本次启动的 mysqld 监控进程和服务子进程，可能重复计算共享页。heapUsed 是 Java 运行时已分配堆减去堆内空闲空间，包含尚未回收的对象。
+- `capacity.json` 记录条件、时间分位、采样、停止和库对账状态。只有命令退出成功、目录清理完成、`passed` 为真、错误集合为空且接收者校验通过才计入通过。旧版 1.4.0 对照包没有输出待修正的在线状态数和堆使用量。脚本按固定指纹记录指标缺失，两版都必须独立验证停机后库内在线行数为零。计时无法外推至公网、正式代理或多个应用实例。
+- `rejoin.py` 先对首条消息完成写入，随后 30 名群成员离线。其间 75 条新消息由其他成员交替发送。重新加入的账号应只见最后 26 条。进程意外退出发生在提交并核对历史之后。程序重启应清理失真的在线位，再完成 200 次重新登录。该项未模拟系统断电或物理磁盘故障。
+
+### 迁移、增量和代理的验证边界
+
+`incremental.py` 无额外参数时用仓库迁移脚本准备 V14。若保留了本项目 1.4.0 交付中的原始可执行包，可传 `--previous` 和该 JAR 路径。程序先比对指定旧包指纹，匹配后才启动，额外检查旧应用对新库的拒绝行为。不要传入其他 JAR 或修改校验来适配未知版本。增量部分只使用本次实验作出的快照、同一段二进制日志和第二个独立实例，不会连接已有服务。脚本不接受任意备份文件或服务地址。
+
+`tls.py` 仅在新建实例上运行 Node 回环代理 `loopback.mjs`。证书、签发材料和本次代理凭据在进程间临时使用。Python 客户端验证独立 CA 与主机名，浏览器只允许本次公钥例外。测试还核对来源头、路径与拒绝情况。禁止把此代理作为公网入口。正式证书、域名、物理网络的 TLS 路径需另行验证。
 
 ## 观察与判定
 
