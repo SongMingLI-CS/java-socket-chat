@@ -64,7 +64,16 @@ public final class SessionManager {
         c.finish();
         RateLimiter.getInstance().forget(c);
         AuthBudget.forget(c);
-        if (detach(c)) PresenceNotifier.notifyFriendsOffline(c.getCurrentUserId());
+        String id = c.getCurrentUserId();
+        if (detach(c)) {
+            PresenceNotifier.notifyFriendsOffline(id);
+        } else if (id != null && dirty.contains(id)) {
+            // A failed presence write to a closing friend can evict their session before onClose.
+            // Re-read under the identity lock so a replacement login stays online.
+            synchronized (lock(id)) {
+                if (dirty.contains(id)) persist(id);
+            }
+        }
     }
 
     private void persist(String id) {
@@ -78,6 +87,12 @@ public final class SessionManager {
     public void reconcile() {
         for (String id : dirty) synchronized (lock(id)) { persist(id); }
     }
+
+    void confirmOffline() {
+        if (sessions.isEmpty()) dirty.clear();
+    }
+
+    public int pendingPresence() { return dirty.size(); }
 
     public boolean isOnline(String id) { return id != null && sessions.containsKey(id); }
     public int getOnlineCount() { return sessions.size(); }

@@ -40,7 +40,8 @@ def run():
             d, "com/chat/server/handler/MessageStatusHandler.class", "handlers"
         )
         missing_file(d, "web/js/model.js", "listeners")
-        missing_file(d, "db/migration/V14__request_notes.sql", "schema")
+        missing_file(d, "db/migration/V16__membership_window.sql", "schema")
+        missing_file(d, "db/migration/V18__messages_archive_inbox.sql", "schema")
         # The minimal running account must not need global DDL or grant privileges.
         user = "lab_app"
         password = secrets.token_hex(20)

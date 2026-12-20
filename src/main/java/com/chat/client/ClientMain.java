@@ -16,7 +16,8 @@ public final class ClientMain {
             ? "register 账号 密码 昵称 | login 账号 密码"
             : "register 账号 昵称 | login 账号（回车后输入密码）")
             + " | send 账号 正文 | "
-            + "group 群号 正文 | friends | history 账号 [条数] | ghistory 群号 | status 发送编号 | logout | quit";
+            + "group 群号 正文 | friends | history 账号 [条数] | ghistory 群号 | status 发送编号 | logout | quit\n"
+            + "groups | members 群号 | invite 群号 好友 版本 | remove 群号 成员 版本 | leave 群号 版本 | change 操作号";
 
     public static void main(String[] args) throws Exception {
         try (ChatClient client = new ChatClient(ProjectConfig.get("chat.client.host", "127.0.0.1"),
@@ -122,7 +123,24 @@ public final class ClientMain {
             System.out.println("请先登录");
             return;
         } else if (cmd.equals("friends")) b.type(MessageType.FRIEND_LIST_REQ);
-        else if (cmd.equals("logout")) b.type(MessageType.LOGOUT_REQ);
+        else if (cmd.equals("groups")) b.type(MessageType.GROUP_LIST_REQ);
+        else if (cmd.equals("members") && p.length == 2) {
+            b.type(MessageType.GROUP_MEMBERS_REQ);
+            payload.addProperty("groupId", p[1]);
+        } else if (cmd.equals("change") && p.length == 2) {
+            b.type(MessageType.GROUP_CHANGE_REQ);
+            payload.addProperty("action", "status");
+            payload.addProperty("requestKey", p[1]);
+        } else if ((cmd.equals("invite") || cmd.equals("remove") || cmd.equals("leave")) && p.length == 3) {
+            String[] args = cmd.equals("leave") ? new String[]{me,p[2]} : p[2].split("\\s+");
+            if (args.length != 2) throw new IllegalArgumentException();
+            b.type(MessageType.GROUP_CHANGE_REQ);
+            payload.addProperty("action", cmd);
+            payload.addProperty("groupId", p[1]);
+            payload.addProperty("qqId", args[0]);
+            payload.addProperty("revision", args[1]);
+            System.out.println("成员操作号 " + tag);
+        } else if (cmd.equals("logout")) b.type(MessageType.LOGOUT_REQ);
         else if ((cmd.equals("send") || cmd.equals("group")) && p.length == 3) {
             if (pending.size() >= 128) { System.out.println("请先核实未确认消息"); return; }
             pending.add(tag);
@@ -178,6 +196,20 @@ public final class ClientMain {
             System.out.println(Json.readString(result, "message", "请求失败"));
         } else if (!Json.readBoolean(result, "success", true)) {
             System.out.println(Json.readString(result, "message", "请求失败，请稍后重试"));
+        } else if (type == MessageType.GROUP_LIST_RESP) {
+            for (JsonElement item : result.getAsJsonArray("groups")) {
+                JsonObject group = item.getAsJsonObject();
+                System.out.println("群 " + group.get("groupId") + " " + group.get("name").getAsString());
+            }
+        } else if (type == MessageType.GROUP_MEMBERS_RESP) {
+            System.out.println("名单版本 " + result.get("revision").getAsString());
+            for (JsonElement item : result.getAsJsonArray("members"))
+                System.out.println("成员 " + item.getAsJsonObject().get("qqId").getAsString());
+        } else if (type == MessageType.GROUP_CHANGE_RESP) {
+            System.out.println(result.has("revision") ? "操作已保存，版本 " + result.get("revision").getAsString()
+                    : "暂未查到该操作，请核对最新名单");
+        } else if (type == MessageType.GROUP_CHANGED) {
+            System.out.println("群成员已变更，请用 groups 和 members 重新核对");
         } else if (type == MessageType.CHAT_HISTORY_RESP && result.has("messages")) {
             for (JsonElement item : result.getAsJsonArray("messages")) {
                 JsonObject m = item.getAsJsonObject();

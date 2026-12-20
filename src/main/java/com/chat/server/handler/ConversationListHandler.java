@@ -23,6 +23,7 @@ public final class ConversationListHandler implements MessageProcessor {
             JsonObject o = new JsonObject();
             o.addProperty("peerId", v.getPeerId());
             o.addProperty("group", v.isGroup());
+            if (v.isGroup()) o.addProperty("membershipId", Long.toString(v.getMembershipId()));
             o.addProperty("pinned", v.isPinned());
             o.addProperty("muted", v.isMuted());
             o.addProperty("peerName", v.getPeerName());

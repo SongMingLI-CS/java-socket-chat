@@ -142,3 +142,87 @@ test('a status miss, wrong author or unrelated result cannot discharge an outsta
       {message:item(5,{clientMsgId:'id',fromId:'1'})},{message:item(5)},{message:item(0,{clientMsgId:'id'})}])
     assert.ok(!confirmedReceipt({...reply,...other},'id','2'));
 });
+
+test('rejoining a group invalidates the old window even without intervening messages',()=>{
+  const r = new Timeline('2',true,'1');
+  r.membershipId='12';
+  r.floor=88;
+  const newest = {groupId:2,membershipId:'12',visibleAfterMsgId:88};
+  assert.equal(r.belongsTo(newest),true);
+  assert.equal(r.belongsTo({...newest,membershipId:'9'}),false);
+  assert.equal(r.belongsTo({...newest,visibleAfterMsgId:77}),false);
+  assert.throws(()=>r.merge(item(88,{msgType:'GROUP_CHAT',toId:'2'})));
+  assert.throws(()=>r.ingest(page([item(80,{msgType:'GROUP_CHAT',toId:'2'})],false,{group:true}),'older'));
+  r.merge(item(89,{msgType:'GROUP_CHAT',toId:'2'}));
+  assert.deepEqual(r.entries.map(m=>m.msgId),[89]);
+});
+
+test('roster change pushes cannot discharge a member operation request',()=>{
+  const events=[];
+  const w = new Wire((kind,data)=>events.push([kind,data]),()=>{});
+  const change={groupId:'2',revision:'52',membershipChanged:true};
+  w.process({type:'GROUP_CHANGED',content:JSON.stringify(change)});
+  assert.deepEqual(events,[['GROUP_CHANGED',change]]);
+});
+
+const backlog = n=>({afterMsgId,beforeMsgId})=>{
+  const start = afterMsgId == null ? Math.max(0,(beforeMsgId ?? n+1)-41) : afterMsgId;
+  const end = Math.min(n,start+40,(beforeMsgId ?? n+1)-1);
+  const messages = Array.from({length:end-start},(_,i)=>item(start+i+1));
+  return page(messages,afterMsgId==null ? start>0 : end<n,{firstUnreadId:1});
+};
+test('a long gap has bounded forward work and cannot advance a read without the tail',async()=>{
+  const r=fresh();
+  let queries=0;
+  const fetchPage = cursor=>{ queries++; return backlog(517)(cursor); };
+  await r.sync(fetchPage);
+  assert.equal(queries,5);
+  assert.equal(r.saved.size,160);
+  assert.equal(r.through,160);
+  assert.equal(r.readCandidate,0);
+  assert.equal(r.newer,true);
+  r.merge(item(518));
+  assert.equal(r.saved.has(518),false);
+  await r.sync(fetchPage);
+  assert.equal(queries,5);
+  for (const end of [320,480,518]) {
+    await r.sync(backlog(518),0,()=>{},'next');
+    assert.equal(r.readCandidate,end===518?518:0);
+    assert.equal(r.entries.length,240);
+    assert.deepEqual(r.entries.map(m=>m.msgId),Array.from({length:240},(_,i)=>end-239+i));
+  }
+  assert.equal(r.newer,false);
+});
+test('reverse pagination, an incoming ACK and explicit latest keep cursor and pending records separate',async()=>{
+  const r=fresh();
+  await r.sync(backlog(10000),0,()=>{},'latest');
+  assert.equal(r.readCandidate,10000);
+  for (let n=0;n<6;n++) r.ingest(backlog(10000)({beforeMsgId:r.oldest}),'older');
+  assert.equal(r.oldest,9721);
+  assert.equal(r.entries.at(-1).msgId,9960);
+  assert.equal(r.newer,true);
+  assert.equal(r.readCandidate,0);
+  const send=r.submit('稍后见');
+  assert(r.acknowledge({peerId:'2',group:false,clientMsgId:send.clientMsgId,msgId:10001,timestamp:1}));
+  assert.equal(r.outgoing.size,0);
+  assert.equal(r.saved.has(10001),false);
+  await assert.rejects(r.sync(async()=>{ throw Error('offline'); },0,()=>{},'latest'));
+  assert.equal(r.oldest,9721);
+  assert.equal(r.readCandidate,0);
+  await r.sync(backlog(10001),0,()=>{},'latest');
+  assert.equal(r.newer,false);
+  assert.equal(r.readCandidate,10001);
+  assert.equal(r.saved.size,40);
+  assert.throws(()=>r.ingest(backlog(10001)({beforeMsgId:10002}),'older'));
+});
+test('an account switch aborts a partially loaded long backlog at the next boundary',async()=>{
+  const r=fresh();
+  let count=0;
+  await r.sync(cursor=>{
+    if (++count===3) r.aborted=true;
+    return backlog(501)(cursor);
+  });
+  assert.equal(count,3);
+  assert.equal(r.readCandidate,0);
+  assert.equal(r.saved.size,40);
+});

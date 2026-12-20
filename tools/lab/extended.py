@@ -70,7 +70,7 @@ PROBE = r"""
           return this.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({type:'ERROR',clientMsgId,
             content:JSON.stringify({code:'SERVICE_UNAVAILABLE',message:'隔离测试临时不可用'})})}));
         }
-        if (t.waiting[type]>0 && ['CHAT_HISTORY_RESP','MSG_READ_RESP','MSG_ACK','CONVERSATION_LIST_RESP','GROUP_CREATE_RESP'].includes(type)){
+        if (t.waiting[type]>0 && ['CHAT_HISTORY_RESP','MSG_READ_RESP','MSG_ACK','CONVERSATION_LIST_RESP','GROUP_CREATE_RESP','GROUP_CHANGE_RESP'].includes(type)){
           t.waiting[type]--; e.stopImmediatePropagation(); held.push([this,e.data]); t.n=held.length;
         }
       });

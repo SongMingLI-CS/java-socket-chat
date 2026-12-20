@@ -139,10 +139,15 @@ public final class ServerMain implements AutoCloseable {
 
     private void logTraffic(String event) {
         com.chat.db.ConnectionPool pool = com.chat.db.ConnectionPool.getInstance();
+        Runtime runtime = Runtime.getRuntime();
         LOG.info(event + " tcp=" + clients.size()
+                + " heapUsed=" + (runtime.totalMemory() - runtime.freeMemory())
+                + " heapCommitted=" + runtime.totalMemory() + " heapLimit=" + runtime.maxMemory()
                 + " ws=" + (webSocket == null ? 0 : webSocket.getConnections().size())
                 + " wsPending=" + (webSocket == null ? 0 : webSocket.pendingHandshakes())
+                + " wsCapacityRejected=" + (webSocket == null ? 0 : webSocket.capacityRefusals())
                 + " online=" + SessionManager.getInstance().getOnlineCount()
+                + " pendingPresence=" + SessionManager.getInstance().pendingPresence()
                 + " keys=" + RateLimiter.getInstance().trackedKeys()
                 + " handlers=" + gate.active() + " tcpRejected=" + rejectedConnections()
                 + " queuedBytes=" + Outbound.pendingBytes() + " oldestMs=" + Outbound.oldestPendingMillis()
@@ -182,8 +187,21 @@ public final class ServerMain implements AutoCloseable {
             workers.shutdownNow();
             Thread.currentThread().interrupt();
         } finally {
+            SessionManager sessions = SessionManager.getInstance();
+            boolean drained = gate.active() == 0 && Outbound.pendingBytes() == 0 && sessions.getOnlineCount() == 0;
+            // Closing a large cohort can evict stale destinations after the final maintenance sweep.
+            // Do a single bounded bulk write, not a potentially unbounded loop on a failed database.
+            if (wasReady && drained && sessions.pendingPresence() != 0) {
+                try {
+                    int fixed = new UserDao().resetAllStatusToOffline();
+                    sessions.confirmOffline();
+                    LOG.info("PRESENCE_RECONCILED rows=" + fixed);
+                } catch (RuntimeException unavailable) {
+                    LOG.warning("PRESENCE_UNRESOLVED");
+                }
+            }
             DBUtil.shutdownPool();
-            if (wasReady) logTraffic(gate.active() == 0 && Outbound.pendingBytes() == 0 ? "STOPPED" : "STOP_UNRESOLVED");
+            if (wasReady) logTraffic(drained && sessions.pendingPresence() == 0 ? "STOPPED" : "STOP_UNRESOLVED");
         }
     }
 

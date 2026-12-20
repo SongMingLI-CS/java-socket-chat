@@ -108,6 +108,9 @@ public enum MessageType {
     MSG_STATUS_RESP(764, "提交结果查询响应"),
     GROUP_MEMBERS_REQ(774, "查看群成员"),
     GROUP_MEMBERS_RESP(775, "群成员列表"),
+    GROUP_CHANGE_REQ(776, "更新群成员"),
+    GROUP_CHANGE_RESP(777, "群成员变更结果"),
+    GROUP_CHANGED(778, "群成员已变更"),
 
     MSG_ACK(762, "消息回执"),
 

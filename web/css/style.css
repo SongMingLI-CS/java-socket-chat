@@ -54,8 +54,9 @@ h2 { font-size:18px }
 .plain:hover,.link,.switch { color:var(--blue) }
 .link:hover,.switch:hover { text-decoration:underline }
 .full { width:100% }
-#toast { position:fixed;z-index:15;bottom:28px;left:50%;transform:translateX(-50%);background:#1b2841ef;color:white;
-  max-width:90vw;border-radius:12px;padding:11px 21px;box-shadow:var(--shadow);text-align:center;pointer-events:none }
+#toast { position:fixed;z-index:15;top:calc(var(--viewport-top,0px) + max(12px,env(safe-area-inset-top)));
+  left:50%;transform:translateX(-50%);background:#1b2841ef;color:white;width:max-content;
+  max-width:min(90vw,480px);overflow-wrap:anywhere;border-radius:12px;padding:11px 21px;box-shadow:var(--shadow);text-align:center;pointer-events:none }
 #welcome { height:100%;overflow-y:auto;display:grid;place-items:center;padding:32px;
   background:radial-gradient(ellipse at 90% 82%,#afbdfb52,transparent 51%),radial-gradient(ellipse at 10% 0,#82caff5c,transparent 54%),var(--window) }
 .entry { align-self:safe center;display:grid;grid-template-columns: .95fr 1fr;width:min(858px,100%);border-radius:26px;
@@ -154,8 +155,9 @@ i.quiet { background:var(--hint) }
 .thread { min-height:0;flex:1;position:relative }
 #log { height:100%;padding:18px clamp(20px,2.4vw,38px) 12px;outline:none;overflow-anchor:none }
 #messages { display:flow-root }
-#earlier,.retryHistory,.begin,.stamp { display:block;margin:4px auto 20px;text-align:center;color:var(--hint);font-size:12px;line-height:20px }
-#earlier,.retryHistory { color:var(--blue) }
+#earlier,#later,.retryHistory,.begin,.stamp { display:block;margin:4px auto 20px;text-align:center;color:var(--hint);font-size:12px;line-height:20px }
+#earlier,#later,.retryHistory { color:var(--blue) }
+#later { padding:8px 16px;background:var(--paper);border-radius:18px;margin-bottom:52px }
 .retryHistory { background:var(--light);border-radius:12px;padding:4px 15px }
 .message { display:flex;gap:11px;margin:0 0 20px;align-items:flex-start;position:relative }
 .message.mine { flex-direction:row-reverse }
@@ -218,6 +220,11 @@ i.quiet { background:var(--hint) }
 #drawer .modalTop { border-bottom:1px solid var(--line) }
 #drawer .modalBody { padding:17px 19px }
 #drawer input { width:100% }
+/* Drawer feedback occupies its own row. Keep the title, search and actions accessible. */
+#drawer .modalTop { flex:none }
+#drawer .modalBody { min-height:0;flex:1 }
+#drawer #toast { position:static;flex:none;align-self:center;transform:none;max-width:calc(100% - 24px);
+  margin:0 0 max(12px,env(safe-area-inset-bottom));padding:10px 14px;font-size:14px;line-height:1.45 }
 #floating { position:fixed;z-index:6;padding:6px;border-radius:12px;min-width:155px;max-height:calc(100dvh - 16px);overflow:auto }
 .action,.choice { display:flex;width:100%;padding:12px;border-radius:8px;justify-content:flex-start;gap:12px;align-items:center }
 .choice { justify-content:space-between;cursor:pointer }
@@ -308,3 +315,48 @@ i.quiet { background:var(--hint) }
   #editor { padding:2px 5px }
 }
 @media(prefers-reduced-motion:reduce) { * { transition:none!important } }
+
+/* Membership controls share the chat drawer in both themes. */
+#friendGate { display:flex;gap:14px;align-items:center;justify-content:center;background:var(--paper);
+  border-top:1px solid var(--line);padding:20px 16px max(20px,env(safe-area-inset-bottom));color:var(--sub);font-size:13px }
+#friendGate button,.rosterHead button,.inviteList .person button { flex:none;min-height:34px;padding:6px 12px }
+.rosterHead,.changeActions { display:flex;gap:12px;align-items:center;justify-content:space-between }
+.rosterHead { color:var(--sub);font-size:13px;margin-bottom:12px;flex-wrap:wrap }
+.rosterHead .glyph { font-size:17px }
+.rosterHint,.roleBadge { border-radius:7px;padding:3px 8px;color:var(--blue);background:var(--light);font-size:12px }
+.rosterHint { margin:4px 0 9px;padding:9px 12px }
+.rosterIdentity { min-width:0;flex:1;gap:10px;text-align:left;justify-content:flex-start;border-radius:8px }
+.rosterIdentity:hover strong { color:var(--blue) }
+.rosterList .person { gap:5px }
+.rosterList .removePerson { color:var(--sub);font-size:13px;min-height:34px;padding:5px 6px;border-radius:6px }
+.rosterList .removePerson:hover { color:var(--red);background:var(--soft) }
+.roster .leave { margin-top:14px;justify-content:center }
+.changeActions { margin-top:20px;justify-content:flex-end }
+.changeActions button { min-height:38px;padding:8px 19px }
+.inviteList { max-height:min(400px,44dvh);margin-top:8px }
+.modalBody:has(.inviteList)>input { width:100% }
+#app,#welcome { height:var(--viewport,100dvh);position:relative;top:var(--viewport-top,0px) }
+#modal { max-height:calc(var(--viewport,100dvh) - 26px) }
+#floating { max-height:calc(var(--viewport,100dvh) - 16px) }
+@media (pointer:coarse) {
+  button { touch-action:manipulation }
+  .top .icon,.tools .icon,.modalTop .icon,.roster .icon { min-width:40px;min-height:40px }
+  .rosterList .removePerson,.inviteList .person button { min-height:42px }
+  .memberCheck { min-height:48px }
+  .message .icon { opacity:1;width:30px;min-height:36px }
+  .bubbleBox { max-width:calc(100% - 86px) }
+  #shortcut { display:none }
+}
+.compactHeight #composer:not(.expanded) { min-height:118px;flex-basis:122px;padding:2px 10px 6px }
+.compactHeight #composer:has(#quoteBar:not([hidden])) { flex-basis:151px;min-height:144px }
+.compactHeight .top { height:49px }
+.compactHeight #editor { padding:1px 4px }
+.compactHeight #composer .tools button { min-height:32px;height:32px }
+.compactHeight .entry { margin:auto }
+@media(max-width:370px) {
+  .top { padding-right:5px;gap:0 }
+  #drawer .modalBody { padding-left:13px;padding-right:13px }
+  .modalBody { padding:2px 16px 18px }
+  .rosterIdentity { gap:6px }
+  .rosterIdentity .avatar { width:34px;height:34px }
+}

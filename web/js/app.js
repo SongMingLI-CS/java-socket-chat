@@ -1,4 +1,4 @@
-import { Wire, Timeline, keyFor, pendingKeys, confirmedReceipt, sameRoom } from './model.js';
+import { Wire, Timeline, WINDOW_SIZE, keyFor, pendingKeys, confirmedReceipt, sameRoom } from './model.js';
 import { el, button, icon, iconButton, avatar, time } from './view.js';
 import { installPanels } from './panels.js';
 
@@ -38,16 +38,17 @@ $('mode').onclick = () => {
 };
 
 const fresh = () => ({
-  me:null, friends:[], groups:[], conversations:[], hidden:[], received:[], sent:[],
+  me:null, friends:[], friendsOnly:true, friendsLoaded:false, change:null, groups:[], conversations:[], hidden:[], received:[], sent:[],
   rooms:new Map(), room:null, panel:'chats', unreadOnly:false, ready:false, requests:0,
-  unverified:new Set(), checking:false, creation:null, pendingRefresh:new Set(), failed:new Set(), busy:false, refreshTimer:0, mutation:0, membership:0, selection:0,
+  unverified:new Set(), restrictedReceipts:new Set(), checking:false, creation:null, pendingRefresh:new Set(), failed:new Set(), busy:false, refreshTimer:0, mutation:0, membership:0, selection:0,
   enter:saved.get('send') !== 'ctrl', offscreen:0, loaded:false
 });
 let state = fresh();
+let composing = false;
 let registering = false, loggingOut = false, heartbeat, retry, attempts = 0, authEpoch = 0;
 const wire = new Wire(pushed, disconnected);
 const panels = installPanels({$, state:()=>state, api, toast, openRoom, renderList, refresh,
-  logout, changePreference, checkReceipts, saveReceiptKeys, verifyGroup, rememberGroup, saved, loadOlder, renderThread, markRead, reconnect, nearBottom, bottom, roomError});
+  logout, changePreference, updateComposer, memberChanged, rememberChange, verifyChange, checkReceipts, saveReceiptKeys, verifyGroup, rememberGroup, saved, loadOlder, renderThread, markRead, reconnect, nearBottom, bottom, roomError});
 function api(...args) {
   if (!state.ready) return Promise.reject(Error('请先恢复连接'));
   return wire.request(...args);
@@ -64,8 +65,11 @@ function clearAccount() {
   }
   panels.close();
   state = fresh();
+  composing = false;
   $('log').scrollTop = 0;
   for (const id of ['messages','self','list','title','quoteBar']) $(id).replaceChildren();
+  $('gateText').textContent = '';
+  $('friendGate').hidden = true;
   $('editor').value = $('filter').value = $('password').value = '';
   $('app').classList.remove('inRoom');
   $('toast').hidden = true;
@@ -132,6 +136,7 @@ async function authenticate(request) {
     state.me = {qqId,nickname,signature,avatarUrl};
     restoreReceiptKeys();
     state.ready = true;
+    state.friendsLoaded = false;
     attempts = 0;
     saved.set('last',qqId);
     state.credential = user.resumeAvailable ? user.token : null;
@@ -225,7 +230,7 @@ function disconnected(code) {
   if (state.room?.group) {
     $('messages').replaceChildren();
     $('title').replaceChildren();
-    $('earlier').hidden = $('unseen').hidden = $('jump').hidden = true;
+    $('later').hidden = $('earlier').hidden = $('unseen').hidden = $('jump').hidden = true;
     $('editor').value = '';
     $('quoteBar').replaceChildren();
     state.room.quote = '';
@@ -289,7 +294,10 @@ async function refreshNow(keys) {
   account.busy = true;
   const todo = [...account.pendingRefresh];
   account.pendingRefresh.clear();
+  // Membership and visibility changes invalidate the snapshot. Reads only
+  // affect one row. Discarding the whole reply can starve every other chat.
   const version = account.mutation, membership = account.membership;
+  const reads = account.readsDuringRefresh = new Map();
   // Keep the two replies independent in transit but publish group previews only
   // after checking the current membership list. A late reply cannot restore a removed group.
   let pendingConversations = null;
@@ -307,7 +315,11 @@ async function refreshNow(keys) {
       } else if (key === 'groups') {
         account.groups = data.groups;
         keepAllowedGroups();
-      } else account.friends = data.friends;
+      } else {
+        account.friends = data.friends;
+        account.friendsOnly = data.friendsOnly !== false;
+        account.friendsLoaded = true;
+      }
     } catch (error) {
       if (account === state && account.ready) {
         account.failed.add(key);
@@ -321,12 +333,22 @@ async function refreshNow(keys) {
     }
   }));
   account.busy = false;
+  account.readsDuringRefresh = null;
   if (account !== state || !account.ready) return;
   if (pendingConversations) {
     if (version !== account.mutation || membership !== account.membership) refresh('conversations');
     else {
       account.failed.delete('conversations');
-      account.conversations = pendingConversations.conversations;
+      account.conversations = pendingConversations.conversations.map(v=>{
+        const key = keyFor(v.peerId,v.group);
+        const confirmed = reads.get(key);
+        if (!confirmed || !v.unread || v.firstUnreadId > confirmed) return v;
+        if (v.lastMsgId <= confirmed) return {...v, unread:0, firstUnreadId:0};
+        // A stale aggregate straddles our cursor. Keep this row until the next
+        // authoritative snapshot, already scheduled by confirmRead. Never
+        // estimate a partial badge from a bounded or out-of-order timeline.
+        return summary(key);
+      }).filter(Boolean);
       account.hidden = pendingConversations.hidden;
       account.loaded = true;
       keepAllowedGroups();
@@ -337,18 +359,24 @@ async function refreshNow(keys) {
     }
   }
   renderList();
-  if (account.room) renderTitle();
+  if (account.room) { renderTitle(); updateComposer(); }
   if (account.pendingRefresh.size) refresh();
 }
 function keepAllowedGroups(unavailable = false) {
-  const allowed = new Set(state.groups.map(g=>String(g.groupId)));
+  const allowed = new Map(state.groups.map(g=>[String(g.groupId),g]));
   const permits = id => !unavailable && !state.failed.has('groups') && allowed.has(String(id));
-  const visible = v => !v.group || permits(v.peerId);
+  const visible = v => {
+    if (!v.group) return true;
+    if (!permits(v.peerId)) return false;
+    const team = allowed.get(String(v.peerId));
+    return (v.membershipId ?? '0') === (team.membershipId ?? '0') &&
+      (v.lastMsgId == null || v.lastMsgId > (team.visibleAfterMsgId ?? 0));
+  };
   const removedHidden = state.hidden.some(v => !visible(v));
   state.conversations = state.conversations.filter(visible);
   state.hidden = state.hidden.filter(visible);
   if (removedHidden) panels.close();
-  for (const r of state.rooms.values()) if (r.group && !permits(r.id)) discard(r);
+  for (const r of state.rooms.values()) if (r.group && (!permits(r.id) || !r.belongsTo(allowed.get(r.id)))) discard(r);
 }
 $('refreshWarning').onclick = () => refreshNow(Object.keys(endpoints));
 function summary(key) { return state.conversations.find(v => keyFor(v.peerId,v.group) === key); }
@@ -363,11 +391,18 @@ function discard(room) {
   // Keep a way to check an in-flight send even if the room was hidden while waiting.
   for (const id of room.outgoing.keys()) state.unverified.add(id);
   room.aborted = true;
+  if (room.group) {
+    room.saved.clear();
+    room.outgoing.clear();
+    room.members.clear();
+    room.draft = room.quote = '';
+  }
   clearTimeout(room.syncTimer);
   clearTimeout(room.readTimer);
   state.rooms.delete(room.key);
   saveReceiptKeys();
   if (state.room === room) {
+    composing = false;
     $('unseen').hidden = $('jump').hidden = true;
     $('quoteBar').replaceChildren();
     panels.close();
@@ -382,6 +417,10 @@ function discard(room) {
 }
 function pushed(type, body) {
   if (!state.ready || !state.me) return;
+  if (type === 'GROUP_CHANGED') {
+    memberChanged(String(body.groupId),body.membershipChanged);
+    return;
+  }
   if (type === 'STATUS_NOTIFY') {
     const person = state.friends.find(u=>u.qqId === body.qqId);
     if (person) {
@@ -420,8 +459,11 @@ function pushed(type, body) {
   const key = keyFor(group ? body.toId : body.fromId, group);
   const room = state.rooms.get(key);
   if (room && !room.aborted) {
+    if (group && body.msgId <= room.floor) return;
     const wasNear = nearBottom();
     const freshMessage = !room.saved.has(body.msgId);
+    if (state.room === room && !wasNear && room.saved.size >= WINDOW_SIZE && body.msgId > room.through)
+      room.newer = room.gap = true;
     room.merge(body);
     if (state.room === room) {
       if (!wasNear && freshMessage) state.offscreen++;
@@ -429,7 +471,9 @@ function pushed(type, body) {
       scheduleSync(room);
     }
   }
-  state.mutation++;
+  // Snapshot requests are serialized. Publish the in-flight snapshot even if
+  // another message arrived, then fetch the pending one. Invalidating each
+  // reply on an active stream would starve the sidebar indefinitely.
   refresh('conversations');
 }
 
@@ -525,6 +569,15 @@ function renderList() {
       const from = v.group && !v.lastFromMe ? (v.lastAuthor || '群成员')+'：' : '';
       add({...v,...label(v.peerId,v.group)},v.group,from + v.lastContent,v);
     }
+    if (!state.unreadOnly && state.loaded && !state.failed.has('groups') && !state.failed.has('conversations')) {
+      // A just-joined group may have no visible history. Give it an entry without
+      // fabricating a message, a timestamp or an unread badge.
+      for (const team of state.groups) {
+        const id = String(team.groupId);
+        if (!summary(keyFor(id,true)) && !state.hidden.some(v=>v.group && String(v.peerId)===id))
+          add(team,true,team.isOwner?'我创建的群聊':'你已加入群聊');
+      }
+    }
     for (const room of state.rooms.values()) {
       if (!room.aborted && !state.unreadOnly && (room.draft || room.outgoing.size || state.room === room) &&
           !state.hidden.some(v=>keyFor(v.peerId,v.group)===room.key))
@@ -612,8 +665,13 @@ async function openRoom(id,group=false) {
   if (!r || r.aborted) {
     const previous = r;
     r = new Timeline(id,group,state.me.qqId);
-    if (previous && previous.me === state.me.qqId) {
+    const team = group && state.groups.find(v=>String(v.groupId)===id);
+    if (group && !team) return toast('请重新核对群聊列表');
+    r.membershipId = team?.membershipId ?? '0';
+    r.floor = team?.visibleAfterMsgId ?? 0;
+    if (previous && previous.me === state.me.qqId && (!group || previous.belongsTo(team))) {
       r.draft = previous.draft;
+      r.quote = previous.quote;
       r.outgoing = previous.outgoing;
     }
     state.rooms.set(key,r);
@@ -622,7 +680,26 @@ async function openRoom(id,group=false) {
     r.separator = summary(key)?.firstUnreadId || 0;
     $('messages').replaceChildren();
   }
+  composing = false;
   state.room = r;
+  // Keep at most eight rooms with cached pages. Preserve drafts and unresolved sends.
+  state.rooms.delete(key);
+  state.rooms.set(key,r);
+  for (const older of [...state.rooms.values()].slice(0,-8)) {
+    if (older.syncing || older.loading || older.aborted) continue;
+    clearTimeout(older.readTimer);
+    clearTimeout(older.syncTimer);
+    older.saved.clear();
+    older.members.clear();
+    older.syncTimer = older.readTimer = older.through = 0;
+    older.older = older.newer = older.started = older.dirty = false;
+    older.gap = true;
+    older.error = '';
+    if (!older.draft && !older.quote && !older.outgoing.size) {
+      older.aborted = true;
+      state.rooms.delete(older.key);
+    }
+  }
   state.offscreen = 0;
   $('app').classList.add('inRoom');
   $('idle').hidden = true;
@@ -637,13 +714,35 @@ async function openRoom(id,group=false) {
   updateComposer();
   if (matchMedia('(min-width: 761px)').matches) $('editor').focus();
   if (group) {
-    api('GROUP_MEMBERS_REQ',{groupId:id}).then(data=>{
-      if (r.aborted || account !== state) return;
-      r.members = new Map(data.members.map(v=>[v.qqId,v]));
-      if (state.room === r) { renderTitle(); renderThread(nearBottom()); }
-    }).catch(e=>roomError(r,e));
+    refreshMembers(r);
   }
   await synchronize(r);
+}
+function refreshMembers(r) {
+  const generation = r.rosterQuery = (r.rosterQuery || 0)+1;
+  api('GROUP_MEMBERS_REQ',{groupId:r.id}).then(data=>{
+    if (r.aborted || r.rosterQuery!==generation) return;
+    if (data.membershipId!==r.membershipId) return memberChanged(r.id,true);
+    r.members = new Map(data.members.map(v=>[v.qqId,v]));
+    if (state.room === r) { renderTitle(); renderThread(nearBottom()); }
+  }).catch(e=>{ if (r.rosterQuery===generation) roomError(r,e); });
+}
+function memberChanged(id,ownMembership) {
+  state.membership++;
+  state.mutation++;
+  const room = state.rooms.get(keyFor(id,true));
+  if (ownMembership) {
+    state.groups = state.groups.filter(v=>String(v.groupId)!==id);
+    keepAllowedGroups();
+    renderList();
+  } else if (room && !room.aborted) {
+    room.members.clear();
+    if (state.room === room) {
+      panels.reloadMembers();
+      refreshMembers(room);
+    }
+  }
+  refresh('groups','conversations');
 }
 function invalidateGroup(id,error) {
   state.membership++;
@@ -676,31 +775,45 @@ function page(r,cursor) {
 }
 function scheduleSync(r) {
   r.gap = true;
+  if (r.newer && !r.syncing) return;
   if (r.syncTimer || r.aborted) return;
   r.syncTimer = setTimeout(() => {
     r.syncTimer = 0;
     if (state.room === r) synchronize(r);
   },380);
 }
-async function synchronize(r) {
+async function synchronize(r,action='auto') {
   clearTimeout(r.syncTimer);
   r.syncTimer = 0;
-  if (r.aborted || !state.ready) return;
+  if (r.aborted || !state.ready || (r.newer && action==='auto' && !r.error)) return;
+  if (r.loading) { r.dirty = true; return; }
   if (r.syncing) { r.dirty = true; return; }
   r.error = '';
-  const show = () => { saveReceiptKeys(); if (state.room === r) renderThread(!r.started || nearBottom()); };
-  const first = !r.started;
+  const show = () => { saveReceiptKeys(); };
+  const first = !r.started, anchor = action==='next' ? windowAnchor('last') : null;
+  const follow = first || action==='latest';
   try {
-    await r.sync(cursor=>page(r,cursor),summary(r.key)?.firstUnreadId || r.separator || 0,show);
+    await r.sync(cursor=>page(r,cursor),summary(r.key)?.firstUnreadId || r.separator || 0,show,action);
     if (state.room === r && !r.aborted) {
-      renderThread(first || nearBottom());
+      renderThread(!r.newer && (follow || nearBottom()) && !anchor);
+      if (anchor) restoreAnchor(anchor);
+      else if (r.newer && first) $('log').scrollTop = 0;
       markRead();
     }
   } catch (error) { roomError(r,error); }
 }
+function windowAnchor(edge) {
+  const nodes = $('messages').querySelectorAll('.message[data-id]');
+  const node = edge==='first' ? nodes[0] : nodes[nodes.length-1];
+  return node && {id:node.dataset.id,top:node.getBoundingClientRect().top};
+}
+function restoreAnchor(anchor) {
+  const row = anchor && $('messages').querySelector('[data-id="'+anchor.id+'"]');
+  if (row) $('log').scrollTop += row.getBoundingClientRect().top - anchor.top;
+}
 async function loadOlder() {
   const r = state.room;
-  if (!r || r.loading || !r.older || !r.oldest || r.aborted) return;
+  if (!r || r.loading || r.syncing || !r.older || !r.oldest || r.aborted) return;
   r.loading = true;
   $('earlier').disabled = true;
   try {
@@ -708,15 +821,18 @@ async function loadOlder() {
     if (r.aborted) return;
     r.ingest(data,'older');
     if (state.room !== r) return;
-    const log = $('log'), previous = log.scrollHeight, offset = log.scrollTop;
+    const anchor = windowAnchor('first');
     renderThread(false);
-    log.scrollTop = offset + log.scrollHeight - previous;
+    restoreAnchor(anchor);
   } catch (e) {
     if (r.group || e.code === 'FORBIDDEN') roomError(r,e);
     else toast('历史记录加载失败，请重试');
   } finally {
     r.loading = false;
-    if (state.room === r) $('earlier').disabled = false;
+    if (state.room === r) {
+      $('earlier').disabled = $('later').disabled = false;
+      if (r.dirty && !r.newer) scheduleSync(r);
+    }
   }
 }
 function nearBottom() {
@@ -725,7 +841,8 @@ function nearBottom() {
 }
 function bottom() {
   $('log').scrollTop = $('log').scrollHeight;
-  $('jump').hidden = true;
+  $('jump').hidden = !state.room?.newer;
+  if (state.room?.newer) $('jump').textContent = '回到最新 ↓';
   state.offscreen = 0;
   markRead();
 }
@@ -771,8 +888,9 @@ function renderThread(scroll) {
   const log = $('log'), host = $('messages'), old = log.scrollTop;
   const entries = r.entries, rows = [];
   $('earlier').hidden = !r.older || !!r.error;
-  $('earlier').disabled = !!r.loading;
-  if (r.error) rows.push(button('同步失败，点击重试',()=>synchronize(r),null,'retryHistory'));
+  $('later').hidden = !r.newer || !!r.error;
+  $('earlier').disabled = $('later').disabled = !!r.loading || r.syncing;
+  if (r.error) rows.push(button('同步失败，点击重试',()=>synchronize(r,'next'),null,'retryHistory'));
   else if (!entries.length) rows.push(el('p','begin',r.started?'还没有消息，来打个招呼吧':'正在载入聊天记录…'));
   const authors = new Map();
   let last = 0;
@@ -805,14 +923,15 @@ function renderThread(scroll) {
   if (scroll) bottom();
   else {
     log.scrollTop = old;
-    $('jump').hidden = nearBottom();
+    $('jump').hidden = nearBottom() && !r.newer;
     $('jump').textContent = state.offscreen ? state.offscreen + ' 条新消息 ↓' : '回到最新 ↓';
   }
   updateUnseen();
 }
 function updateUnseen() {
   const line = $('messages').querySelector('.unreadLine');
-  $('unseen').hidden = !line || line.getBoundingClientRect().bottom >= $('log').getBoundingClientRect().top;
+  const compact = $('log').clientHeight < 220 && $('messages').childElementCount <= 6;
+  $('unseen').hidden = !line || compact || line.getBoundingClientRect().bottom >= $('log').getBoundingClientRect().top;
 }
 $('unseen').onclick = () => {
   $('messages').querySelector('.unreadLine')?.scrollIntoView({block:'start'});
@@ -837,7 +956,7 @@ async function confirmRead(r) {
     if (r.aborted || r.me !== state.me?.qqId || data.peerId !== r.id || data.group !== r.group ||
         data.lastMsgId !== lastMsgId) return;
     r.read = Math.max(r.read,lastMsgId);
-    state.mutation++;
+    state.readsDuringRefresh?.set(r.key,r.read);
     refresh('conversations');
     done = true;
   } catch (e) {
@@ -853,7 +972,7 @@ async function confirmRead(r) {
 }
 $('log').onscroll = () => {
   updateUnseen();
-  if (nearBottom()) {
+  if (nearBottom() && !state.room?.newer) {
     state.offscreen = 0;
     $('jump').hidden = true;
     markRead();
@@ -864,12 +983,20 @@ $('log').onscroll = () => {
 };
 document.addEventListener('visibilitychange',()=>{
   if (!document.hidden && state.ready) {
-    refresh('conversations','groups','requests');
+    refresh('conversations','groups','requests','friends');
     if (state.room) synchronize(state.room);
   }
 });
 $('earlier').onclick = loadOlder;
-$('jump').onclick = bottom;
+$('later').onclick = () => {
+  const r = state.room;
+  if (r?.newer && !r.loading && !r.syncing) synchronize(r,'next');
+};
+$('jump').onclick = () => {
+  const r = state.room;
+  if (!r?.newer) return bottom();
+  if (!r.loading && !r.syncing) panels.jumpLatest(r,()=>synchronize(r,'latest'));
+};
 $('back').onclick = () => {
   panels.close();
   $('app').classList.remove('inRoom');
@@ -878,7 +1005,6 @@ $('back').onclick = () => {
 
 function updated(r) {
   if (r.aborted) return;
-  state.mutation++;
   if (state.room === r) { renderThread(nearBottom()); scheduleSync(r); }
   refresh('conversations');
 }
@@ -893,6 +1019,8 @@ function restoreReceiptKeys() {
     const live = allPending();
     for (const key of pendingKeys(sessionStorage.getItem('qingyu.pending.'+state.me.qqId)))
       if (!live.has(key)) state.unverified.add(key);
+    const change = pendingKeys(sessionStorage.getItem('qingyu.change.'+state.me.qqId));
+    if (!state.change && change.size===1) state.change = {key:[...change][0]};
     const group = pendingKeys(sessionStorage.getItem('qingyu.create.'+state.me.qqId));
     if (!state.creation && group.size === 1) state.creation = {key:[...group][0]};
   } catch { /* In-memory delivery still works when storage is disabled. */ }
@@ -901,9 +1029,31 @@ function restoreReceiptKeys() {
 function pendingNotice() {
   const labels = [];
   if (state.unverified.size) labels.push(state.unverified.size+' 条发送');
+  if (state.change && !state.change.sending) labels.push('1 次成员操作');
   if (state.creation && !state.creation.sending) labels.push('1 次建群');
   $('pendingNotice').hidden = labels.length === 0;
   $('pendingNotice').textContent = labels.length ? labels.join('、')+' 待核实 ›' : '';
+}
+function rememberChange(change) {
+  state.change = change;
+  try {
+    const name = 'qingyu.change.'+state.me.qqId;
+    if (change) sessionStorage.setItem(name,JSON.stringify([change.key]));
+    else sessionStorage.removeItem(name);
+  } catch { /* In-memory status remains available. */ }
+  pendingNotice();
+}
+async function verifyChange() {
+  const account = state, change = state.change;
+  if (!change || change.sending) return;
+  const response = await api('GROUP_CHANGE_REQ',{action:'status',requestKey:change.key});
+  if (account!==state || change!==account.change) return;
+  if (!response.found) throw Error('暂未查到操作记录，请先检查群列表和最新成员。');
+  rememberChange(null);
+  state.membership++;
+  panels.close();
+  refresh('groups','conversations');
+  toast('该操作已保存，请以最新成员名单为准');
 }
 function rememberGroup(creation) {
   state.creation = creation;
@@ -951,8 +1101,16 @@ async function checkReceipts() {
       const r = [...account.rooms.values()].find(r=>r.outgoing.has(key) && !r.aborted);
       if (r) { await verifyOrRetry(r,r.outgoing.get(key),false); continue; }
       if (!account.unverified.has(key)) continue;
-      const reply = await api('MSG_STATUS_REQ',{clientMsgId:key});
+      let reply;
+      try { reply = await api('MSG_STATUS_REQ',{clientMsgId:key}); }
+      catch (e) {
+        if (e.code!=='FORBIDDEN') throw e;
+        // A group no longer shared cannot block verification of unrelated messages.
+        if (account === state && account.unverified.has(key)) account.restrictedReceipts.add(key);
+        continue;
+      }
       if (account !== state) return;
+      account.restrictedReceipts.delete(key);
       if (confirmedReceipt(reply,key,account.me.qqId)) {
         account.unverified.delete(key);
         confirmed++;
@@ -1001,12 +1159,20 @@ async function deliver(r,msg) {
   try {
     const ack = await api(msg.msgType,msg.content,msg.clientMsgId,r.id);
     if (r.aborted) return;
-    if (r.acknowledge(ack)) updated(r);
+    if (r.acknowledge(ack)) {
+      updated(r);
+      if (r.newer && state.room === r) toast('已保存，回到最新可查看这条消息');
+    }
     else r.fail(msg.clientMsgId,'unknown','请核对原消息');
   } catch (e) {
     r.fail(msg.clientMsgId,e.code==='CONFLICT'?'conflict':block(e)?'unknown':'failed',e.message);
     if (e.code === 'FORBIDDEN') roomError(r,e);
-    else if (state.room === r && state.ready) toast(e.message);
+    else if (!r.aborted && r.me===state.me?.qqId && e.code==='FRIEND_REQUIRED') {
+      state.friends = state.friends.filter(v=>v.qqId!==r.id);
+      refresh('friends');
+      updateComposer();
+      toast(e.message);
+    } else if (state.room === r && state.ready) toast(e.message);
   } finally {
     if (!r.aborted) { saveReceiptKeys(); renderList(); }
     if (state.room === r) renderThread(nearBottom());
@@ -1014,7 +1180,7 @@ async function deliver(r,msg) {
 }
 function send() {
   const r = state.room;
-  if (!state.ready || !r || r.aborted || !r.draft.trim() || $('send').disabled) return;
+  if (composing || !state.ready || !r || r.aborted || !r.draft.trim() || $('send').disabled) return;
   if (r.outgoing.size >= 50 || allPending().size >= 100) return toast('请先核实待确认的消息');
   try {
     const msg = r.submit(r.quote+r.draft);
@@ -1030,21 +1196,41 @@ function updateComposer() {
   const n = (r?.draft.length||0)+(r?.quote.length||0);
   $('counter').textContent = n >= 3500 ? n+' / 4000' : '';
   $('counter').classList.toggle('tooLong',n>4000);
-  $('editor').disabled = !state.ready;
-  $('send').disabled = !state.ready || !r?.draft.trim() || n>4000;
+  const restricted = r && !r.group && state.friendsOnly &&
+    (!state.friendsLoaded || !state.friends.some(v=>v.qqId===r.id));
+  $('composer').hidden = !!restricted;
+  $('friendGate').hidden = !restricted;
+  if (restricted) {
+    const waiting = state.sent.some(v=>v.toId===r.id && v.status===0);
+    $('gateText').textContent = !state.friendsLoaded ? '正在核对好友关系' :
+      waiting ? '好友申请已发出，等待对方通过' : '成为好友后就能继续聊天';
+    $('gateAction').textContent = state.friendsLoaded ? '添加好友' : '重新同步';
+    $('gateAction').disabled = !state.ready || waiting;
+  }
+  $('editor').disabled = !state.ready || !!restricted;
+  $('send').disabled = !state.ready || composing || !!restricted || !r?.draft.trim() || n>4000;
   $('shortcut').textContent = state.enter ? 'Enter 发送，Shift + Enter 换行' : 'Ctrl + Enter 发送';
   $('quoteBar').hidden = !r?.quote;
   if (r?.quote) $('quoteBar').replaceChildren(el('span','cut',r.quote),iconButton('取消引用',()=>{
     r.quote = ''; updateComposer();
   },'close'));
 }
+$('gateAction').onclick = () => {
+  const r = state.room;
+  if (!state.friendsLoaded) return refresh('friends');
+  if (r && !r.group) panels.apply({qqId:r.id,nickname:label(r.id,false).peerName});
+};
+// Composition events must use the event listener API. Some engines accept an
+// oncompositionstart property assignment without ever calling the function.
+$('editor').addEventListener('compositionstart',() => { composing = true; updateComposer(); });
+$('editor').addEventListener('compositionend',() => { composing = false; $('editor').oninput(); });
 $('editor').oninput = () => {
   if (state.room) state.room.draft = $('editor').value;
   updateComposer();
 };
 $('editor').onkeydown = e => {
-  if (e.isComposing || e.keyCode===229) return;
-  if (e.key === 'Enter' && !e.shiftKey && (state.enter ? !e.ctrlKey && !e.metaKey : e.ctrlKey || e.metaKey)) {
+  if (composing || e.isComposing || e.keyCode===229) return;
+  if (e.key === 'Enter' && !e.repeat && !e.shiftKey && (state.enter ? !e.ctrlKey && !e.metaKey : e.ctrlKey || e.metaKey)) {
     e.preventDefault();
     send();
   }
@@ -1127,3 +1313,28 @@ document.addEventListener('keydown',e=>{
 $('account').value = saved.get('last') || '';
 $('remember').checked = !!saved.get('resume');
 if (saved.get('resume')) reconnect();
+
+// Keep the editor above keyboards which resize only the visual viewport.
+// Do not override the user's pinch-zoom scale or scroll a reader away from older messages.
+function fitViewport() {
+  const vp = window.visualViewport;
+  const active = vp && vp.scale === 1 && matchMedia('(max-width:760px), (pointer:coarse)').matches;
+  const root = document.documentElement;
+  const follow = state.room && !$('room').hidden && nearBottom();
+  root.style.setProperty('--viewport',active ? Math.round(vp.height)+'px' : '100dvh');
+  root.style.setProperty('--viewport-top',active ? Math.round(vp.offsetTop)+'px' : '0px');
+  root.classList.toggle('compactHeight',!!active && vp.height<460);
+  if (follow) bottom();
+  updateUnseen();
+}
+window.visualViewport?.addEventListener('resize',fitViewport);
+window.visualViewport?.addEventListener('scroll',fitViewport);
+window.addEventListener('pageshow',event=>{
+  fitViewport();
+  if (!event.persisted || !state.me) return;
+  if (!wire.online) {
+    if (state.ready) disconnected(1006);
+    else reconnect();
+  } else refresh('groups','friends','requests','conversations');
+});
+fitViewport();

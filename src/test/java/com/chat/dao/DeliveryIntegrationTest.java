@@ -25,10 +25,12 @@ class DeliveryIntegrationTest {
     @BeforeAll static void database() throws Exception {
         com.chat.db.TestDatabase.requireDisposable();
         SchemaMigrator.bootstrapAndMigrate();
-        assertEquals(14, SchemaMigrator.currentVersion());
+        assertEquals(18, SchemaMigrator.currentVersion());
     }
     @BeforeEach void people() {
         for (String person : List.of(a,b,c,outside)) createUser(person);
+        new FriendDao().addFriendship(a,b);
+        new FriendDao().addFriendship(a,c);
     }
 
     private void createUser(String id) {
@@ -50,6 +52,111 @@ class DeliveryIntegrationTest {
             Future<T> g = workers.submit(() -> { start.await(3, TimeUnit.SECONDS); return second.call(); });
             return List.of(f.get(15, TimeUnit.SECONDS),g.get(15, TimeUnit.SECONDS));
         } finally { workers.shutdownNow(); }
+    }
+
+    private final MembershipDao memberships = new MembershipDao();
+
+    @Test void privateWriteAndInvitationRequireBothDirectionsEvenWithoutClientKeys() {
+        FriendDao friends = new FriendDao();
+        String g = String.valueOf(groups.create("规则", a, List.of(b)));
+        long saved = messages.save(message(a,b,"已保留","saved",false));
+        friends.removeFriendship(a,b);
+        assertEquals(ErrorCode.FRIEND_REQUIRED, assertThrows(ValidationException.class,
+                ()->messages.save(message(a,b,"已删除",null,false))).getErrorCode());
+        assertEquals(saved,messages.status(a,"saved").getMsgId());
+        assertFalse(messages.submit(message(a,b,"已保留","saved",false)).created);
+        assertEquals(List.of(saved),ids(messages.findHistory(b,a,null,10)));
+        transaction(conn->update(conn,"INSERT INTO friends(user_id,friend_id) VALUES(?,?)",a,outside));
+        assertTrue(new FriendDao().snapshot(a).profiles.stream().noneMatch(person->outside.equals(person.getQqId())));
+        assertThrows(ValidationException.class,()->messages.save(message(a,outside,"单边","no",false)));
+        assertThrows(ValidationException.class,()->messages.save(message(outside,a,"另一边","no",false)));
+        assertThrows(ValidationException.class,()->groups.create("混入非好友",a,List.of(c,outside),"no"));
+        assertThrows(ValidationException.class,()->memberships.change(a,g,"invite",outside,0,"no"));
+        assertNull(memberships.receipt(a,"no"));
+        assertEquals(1,groups.findGroupsOf(a).size());
+        assertEquals(2,groups.members(a,g).size());
+        assertEquals(1,messages.submit(message(a,g,"同群仍能说话","in",true)).recipients.size());
+    }
+
+    @Test void membershipWindowCoversHotColdStatusReadPreviewAndPreferences() {
+        String g = String.valueOf(groups.create("新成员", a, List.of(b)));
+        long old = messages.save(message(b,g,"较早","old",true));
+        long cold = messages.save(message(a,g,"归档","cold",true));
+        transaction(conn->{
+            update(conn,"INSERT INTO messages_archive SELECT * FROM messages WHERE msg_id=?",cold);
+            return update(conn,"DELETE FROM messages WHERE msg_id=?",cold);
+        });
+        long join = memberships.change(a,g,"invite",c,0,"add").revision;
+        assertEquals(cold,groups.findGroupsOf(c).get(0).getVisibleAfterMsgId());
+        assertTrue(messages.page(c,g,true,null,0L,10).items.isEmpty());
+        assertTrue(messages.findConversations(c).isEmpty());
+        assertEquals(0,messages.countUnreadTotal(c));
+        assertThrows(ValidationException.class,()->messages.markRead(c,g,true,cold));
+        assertThrows(ValidationException.class,()->messages.markRead(c,g,true,old));
+        long first = messages.save(message(a,g,"进群后","first",true));
+        long mine = messages.save(message(c,g,"本次加入","mine",true));
+        assertEquals(first,messages.page(c,g,true,null,null,1).firstUnread);
+        assertEquals(List.of(first),ids(messages.page(c,g,true,mine,null,10).items));
+        assertEquals(1,messages.countUnreadTotal(c));
+        assertEquals(1,messages.markRead(c,g,true,mine));
+        new ConversationStateDao().apply(c,g,true,true,true,true);
+        long leave = memberships.change(c,g,"leave",c,join,"exit").revision;
+        assertThrows(ValidationException.class,()->memberships.roster(c,g));
+        assertThrows(ValidationException.class,()->messages.status(c,"mine"));
+        long gap = messages.save(message(a,g,"退出期间","gap",true));
+        long back = memberships.change(a,g,"invite",c,leave,"again").revision;
+        assertEquals(back,memberships.roster(c,g).membershipId);
+        assertEquals(gap,groups.findGroupsOf(c).get(0).getVisibleAfterMsgId());
+        assertThrows(ValidationException.class,()->messages.status(c,"mine"));
+        assertThrows(ValidationException.class,()->messages.submit(message(c,g,"本次加入","mine",true)));
+        assertThrows(ValidationException.class,()->messages.markRead(c,g,true,mine));
+        assertTrue(messages.findConversations(c).isEmpty());
+        assertTrue(messages.page(c,g,true,null,null,40).items.isEmpty());
+        long recent = messages.save(message(a,g,"重入后","recent",true));
+        Conversation v = messages.findConversations(c).get(0);
+        assertEquals(recent,v.getLastMsgId());
+        assertEquals(recent,v.getFirstUnreadId());
+        assertFalse(v.isHidden() || v.isMuted() || v.isPinned());
+        assertEquals(1,messages.countUnreadTotal(c));
+        assertEquals(List.of(recent),ids(messages.page(c,g,true,null,0L,40).items));
+        assertEquals(List.of(old,cold,first,mine,gap,recent),ids(messages.page(a,g,true,null,0L,40).items));
+    }
+
+    @Test void revisionsAndReplaysCannotRemoveOrResurrectANewerMembership() throws Exception {
+        String g = String.valueOf(groups.create("成员变动",a,List.of(b)));
+        assertThrows(ValidationException.class,()->memberships.change(b,g,"invite",c,0,"denied"));
+        assertThrows(ValidationException.class,()->memberships.change(b,g,"remove",a,0,"denied"));
+        assertThrows(ValidationException.class,()->memberships.change(b,g,"leave",a,0,"denied"));
+        assertThrows(ValidationException.class,()->memberships.change(a,g,"leave",a,0,"denied"));
+        assertThrows(ValidationException.class,()->memberships.change(a,g,"remove",a,0,"denied"));
+        Callable<MembershipDao.Change> add = ()->memberships.change(a,g,"invite",c,0,"joined");
+        List<MembershipDao.Change> both = race(add,add);
+        assertEquals(both.get(0).revision,both.get(1).revision);
+        assertNotEquals(both.get(0).replayed,both.get(1).replayed);
+        long rev = both.get(0).revision;
+        assertEquals(Long.toString(rev),memberships.receipt(a,"joined"));
+        assertNull(memberships.receipt(c,"joined"));
+        assertThrows(ValidationException.class,()->memberships.change(a,g,"remove",c,rev,"joined"));
+        long left = memberships.change(a,g,"remove",c,rev,"removed").revision;
+        assertTrue(add.call().replayed);
+        assertFalse(groups.isMember(Long.parseLong(g),c));
+        long rejoin = memberships.change(a,g,"invite",c,left,"back").revision;
+        assertTrue(memberships.change(a,g,"remove",c,rev,"removed").replayed);
+        assertThrows(ValidationException.class,()->memberships.change(a,g,"remove",c,rev,"late"));
+        assertEquals(rejoin,memberships.roster(c,g).membershipId);
+        assertEquals(3,groups.members(a,g).size());
+    }
+
+    @Test void inviteRacingSendHasTheSameRecipientsAsDurableHistory() throws Exception {
+        for (int i=0;i<10;i++) {
+            String g = String.valueOf(groups.create("并发入群",a,List.of(b)));
+            List<Object> result = DeliveryIntegrationTest.<Object>race(
+                    ()->messages.submit(message(b,g,"线性化","msg"+g,true)),
+                    ()->memberships.change(a,g,"invite",c,0,"add"+g));
+            MessageDao.Receipt sent = (MessageDao.Receipt)result.get(0);
+            assertEquals(sent.recipients.contains(c),!messages.page(c,g,true,null,null,1).items.isEmpty());
+            assertEquals(sent.recipients.contains(c),messages.findConversations(c).stream().anyMatch(v->g.equals(v.getPeerId())));
+        }
     }
 
     @Test void accountLookupTreatsUnderscoresAndPercentSignsAsLiteralText() {
@@ -97,6 +204,7 @@ class DeliveryIntegrationTest {
         long group = groups.create("同号",a,List.of(b,c));
         String peer = Long.toString(group);
         createUser(peer);
+        new FriendDao().addFriendship(peer,b);
         long direct = messages.save(message(peer,b,"个人消息","p",false));
         long shared = messages.save(message(a,peer,"群消息","g",true));
         assertEquals(List.of(direct), ids(messages.findHistory(b,peer,null,5)));
@@ -141,6 +249,37 @@ class DeliveryIntegrationTest {
             messages.markRead(b,peer,team,hot);
             assertEquals(0,new FriendDao().snapshot(b).unreadTotal);
             assertEquals(0,messages.findConversations(b).stream().mapToInt(Conversation::getUnreadCount).sum());
+        }
+    }
+
+    @Test void inboxUsesHotRowsOnceAcrossInterleavedColdHistoryAndOverlaps() {
+        String group = Long.toString(groups.create("冷热对账", a, List.of(b)));
+        for (boolean team : List.of(false, true)) {
+            String target = team ? group : b;
+            String peer = team ? group : a;
+            long first = messages.save(message(a,target,"第一条","one"+team,team));
+            long middle = messages.save(message(a,target,"第二条","two"+team,team));
+            long tail = messages.save(message(a,target,"最后一条","three"+team,team));
+            transaction(conn -> {
+                update(conn,"INSERT INTO messages_archive SELECT * FROM messages WHERE msg_id IN (?,?,?)",
+                        first,middle,tail);
+                update(conn,"UPDATE messages_archive SET content='过期副本' WHERE msg_id=?",tail);
+                return update(conn,"DELETE FROM messages WHERE msg_id=?",middle);
+            });
+            try {
+                Conversation room = messages.findConversations(b).stream()
+                        .filter(v -> v.isGroup() == team && v.getPeerId().equals(peer)).findFirst().orElseThrow();
+                assertEquals(tail,room.getLastMsgId());
+                assertEquals("最后一条",room.getLastContent());
+                assertEquals(first,room.getFirstUnreadId());
+                assertEquals(3,room.getUnreadCount());
+                assertEquals(3,new FriendDao().snapshot(b).unreadTotal);
+                assertEquals(List.of(first,middle,tail),ids(messages.page(b,peer,team,null,null,10).items));
+            } finally {
+                transaction(conn -> update(conn,"DELETE FROM messages_archive WHERE msg_id IN (?,?)",first,tail));
+            }
+            messages.markRead(b,peer,team,tail);
+            assertEquals(0,messages.countUnreadTotal(b));
         }
     }
 
@@ -217,13 +356,14 @@ class DeliveryIntegrationTest {
         assertThrows(ValidationException.class,()->groups.create("其他群",a,List.of(b,prefix+"absent"),"fail"));
         assertEquals(1,groups.findGroupsOf(a).size());
         List<String> people = new ArrayList<>();
-        for (int i=0;i<50;i++) { String id=prefix+"i"+i;createUser(id);people.add(id); }
+        for (int i=0;i<50;i++) { String id=prefix+"i"+i;createUser(id);new FriendDao().addFriendship(a,id);people.add(id); }
         assertEquals(51,groups.create("满员",a,people,"limit").members.size());
         people.add(b);
         assertThrows(ValidationException.class,()->groups.create("超员",a,people,"tooMany"));
     }
 
     @Test void concurrentFriendRequestsAndDecisionsDoNotResurrectAfterRemoval() throws Exception {
+        new FriendDao().removeFriendship(a,b);
         FriendRequestDao requests = new FriendRequestDao();
         List<Long> keys = race(()->request(requests,a,b),()->request(requests,b,a));
         assertEquals(1,keys.stream().filter(id->id>0).count());

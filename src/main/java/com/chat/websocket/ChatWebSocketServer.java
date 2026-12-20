@@ -20,6 +20,7 @@ public final class ChatWebSocketServer extends WebSocketServer {
     private final RequestGate gate;
     private final CompletableFuture<Void> started = new CompletableFuture<>();
     private final int capacity = Math.max(1, ProjectConfig.getInt("chat.server.ws.maxConnections", 200));
+    private final java.util.concurrent.atomic.LongAdder capacityRefusals = new java.util.concurrent.atomic.LongAdder();
     private final Map<WebSocket, ScheduledFuture<?>> handshakes = new ConcurrentHashMap<>();
     private final ExecutorService cleanup = new ThreadPoolExecutor(1, 3, 20, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(256), job -> {
@@ -41,6 +42,7 @@ public final class ChatWebSocketServer extends WebSocketServer {
     @Override protected void allocateBuffers(WebSocket socket) throws InterruptedException {
         super.allocateBuffers(socket);
         if (handshakes.size() + getConnections().size() >= capacity) {
+            capacityRefusals.increment();
             socket.closeConnection(1013, "busy");
             return;
         }
@@ -66,11 +68,18 @@ public final class ChatWebSocketServer extends WebSocketServer {
     @Override public void onOpen(WebSocket socket, ClientHandshake handshake) {
         clearDeadline(socket);
         String origin = handshake.getFieldValue("Origin");
-        if (!gate.accepting() || !ProjectConfig.allowedOrigins().contains(origin) || getConnections().size() > capacity) {
+        InetSocketAddress peer = socket.getRemoteSocketAddress();
+        String source = HandshakeSource.resolve(peer == null ? null : peer.getAddress(), handshake);
+        if (source == null || !gate.accepting() || !ProjectConfig.allowedOrigins().contains(origin)) {
             socket.close(1008, "origin or capacity");
             return;
         }
-        socket.setAttachment(new WebSocketSession(socket));
+        if (getConnections().size() > capacity) {
+            capacityRefusals.increment();
+            socket.close(1013, "busy");
+            return;
+        }
+        socket.setAttachment(new WebSocketSession(socket, source));
     }
 
     @Override public void onMessage(WebSocket socket, ByteBuffer binary) {
@@ -107,6 +116,7 @@ public final class ChatWebSocketServer extends WebSocketServer {
         LOG.fine("websocket error " + error.getClass().getSimpleName());
     }
 
+    public long capacityRefusals() { return capacityRefusals.sum(); }
     public int pendingHandshakes() { return handshakes.size(); }
 
     public void shutdown() throws InterruptedException {

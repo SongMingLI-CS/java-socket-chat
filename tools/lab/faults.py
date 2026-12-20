@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import socket
 import sys
 import time
@@ -22,6 +23,7 @@ from extended import (
 )
 from flow import add, button, click, login, ready, room, send, signup, wait
 from isolated import db
+from lifecycle import metrics
 from playwright.sync_api import expect, sync_playwright
 from run_local import Server
 
@@ -181,7 +183,7 @@ def check_transport(s, browser):
         with socket.create_connection(("127.0.0.1", s.tcp), timeout=3) as second:
             try:
                 closed = second.recv(1) == b""
-            except ConnectionResetError:
+            except (ConnectionAbortedError, ConnectionResetError):
                 closed = True
             passed(
                 "one-slot raw listener rejects a second concurrent pre-handshake",
@@ -191,13 +193,18 @@ def check_transport(s, browser):
         try:
             while first.recv(1024):
                 pass
-        except ConnectionResetError:
+        except (ConnectionAbortedError, ConnectionResetError):
             pass
         passed("incomplete raw handshake is released", time.monotonic() - t < 3)
     start = time.monotonic()
     header = bytes.fromhex("aced0005")
     ok = False
-    while time.monotonic() - start < 2 and not ok:
+    retries = 0
+    deadline = start + 2
+    # Winsock may report the server closing a just-connected stream as
+    # WSAECONNABORTED or WSAECONNRESET. Count every failed attempt and
+    # reconcile it with the server after shutdown. Timeouts still fail.
+    while time.monotonic() < deadline and not ok:
         try:
             with socket.create_connection(("127.0.0.1", s.tcp), timeout=2) as third:
                 third.sendall(header)
@@ -208,15 +215,19 @@ def check_transport(s, browser):
                         break
                     data += part
                 ok = data == header
-        except ConnectionResetError:
+        except (ConnectionAbortedError, ConnectionResetError):
             pass
         if not ok:
+            retries += 1
             time.sleep(0.05)
-    passed("new native stream is accepted after release", ok)
+    passed(
+        "new native stream is accepted after release",
+        ok and time.monotonic() <= deadline,
+    )
     with socket.create_connection(("127.0.0.1", s.ws), timeout=4) as silent:
         try:
             closed = silent.recv(1) == b""
-        except ConnectionResetError:
+        except (ConnectionAbortedError, ConnectionResetError):
             closed = True
         passed("incomplete WebSocket handshake deadline", closed)
     p = browser.new_page()
@@ -235,6 +246,7 @@ def check_transport(s, browser):
     )
     passed("opened but unauthenticated WebSocket expires", status)
     p.close()
+    return retries
 
 
 def main():
@@ -254,13 +266,32 @@ def main():
                     "CHAT_SERVER_AUTHMILLIS": "1500",
                 },
             ) as s:
-                check_transport(s, browser)
+                retries = check_transport(s, browser)
+            stopped = metrics(
+                s.log.read_text(encoding="utf-8", errors="replace"), "STOPPED"
+            )
+            passed(
+                "all raw refusals match the single-slot server counter",
+                s.p.returncode == 0
+                and stopped["tcpRejected"] == 1 + retries
+                and stopped["tcp"] == 0
+                and stopped["handlers"] == 0,
+            )
+            report["transport"] = {
+                "retries": retries,
+                "tcpRejected": stopped["tcpRejected"],
+                "tcp": stopped["tcp"],
+                "handlers": stopped["handlers"],
+            }
             with Server(d) as s:
                 start(browser, d, s, errors)
         except BaseException as e:
             print(
                 "FAIL",
                 type(e).__name__,
+                str(e)
+                if re.fullmatch(r"isolated SQL error (?:[0-9]+|unknown)", str(e))
+                else "",
                 [
                     (x.name, x.lineno)
                     for x in traceback.extract_tb(e.__traceback__)

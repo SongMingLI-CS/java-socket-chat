@@ -22,6 +22,8 @@ public enum ErrorCode {
     /** 无权限：已登录但无权操作目标资源（如处理他人的好友申请）。 */
     FORBIDDEN(403, "无权执行该操作"),
 
+    FRIEND_REQUIRED(1001, "请先互加好友"),
+
     /** 目标不存在。 */
     NOT_FOUND(404, "目标不存在"),
 

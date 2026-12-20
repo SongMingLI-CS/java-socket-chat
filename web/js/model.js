@@ -28,6 +28,10 @@ export function normalize(text) {
   return value;
 }
 
+// Keep one bounded history window. Older and newer pages remain available on the server.
+export const WINDOW_SIZE = 240;
+const MAX_FORWARD_PAGES = 4;
+
 // Only server history pages can advance a contiguous read position. Live pushes can arrive in any order.
 export class Timeline {
   constructor(id, group, me) {
@@ -35,6 +39,8 @@ export class Timeline {
     this.group = !!group;
     this.key = keyFor(id, group);
     this.me = me;
+    this.membershipId = '0';
+    this.floor = 0;
     this.saved = new Map();
     this.outgoing = new Map();
     this.draft = '';
@@ -43,6 +49,7 @@ export class Timeline {
     this.through = 0;
     this.read = 0;
     this.older = false;
+    this.newer = false;
     this.started = false;
     this.syncing = false;
     this.dirty = false;
@@ -52,14 +59,18 @@ export class Timeline {
     this.syncTimer = 0;
     this.readTimer = 0;
   }
+  belongsTo(team) {
+    return this.group && team && String(team.groupId) === this.id &&
+      (team.membershipId ?? '0') === this.membershipId && (team.visibleAfterMsgId ?? 0) === this.floor;
+  }
   submit(content) {
     const record = {fromId:this.me, toId:this.id, clientMsgId:unique(), content:normalize(content),
       timestamp:Date.now(), attempts:0, msgType:this.group?'GROUP_CHAT':'PRIVATE_CHAT', state:'sending'};
     this.outgoing.set(record.clientMsgId,record);
     return record;
   }
-  merge(message) {
-    if (!message || !sameRoom(message,this,this.me) || !Number.isSafeInteger(message.msgId) || message.msgId <= 0)
+  merge(message, history = false) {
+    if (!message || !sameRoom(message,this,this.me) || !Number.isSafeInteger(message.msgId) || message.msgId <= this.floor)
       throw Error('消息与当前会话不一致，请重新同步');
     const stored = this.saved.get(message.msgId);
     if (stored && (stored.content !== message.content || stored.fromId !== message.fromId ||
@@ -68,7 +79,21 @@ export class Timeline {
     }
     const pending = message.fromId === this.me && this.outgoing.get(message.clientMsgId);
     if (pending && pending.content === message.content) this.outgoing.delete(message.clientMsgId);
-    if (!stored) this.saved.set(message.msgId, {...message, state:'saved'});
+    if (stored) return;
+    // Keep a paged-out tail out of the DOM, even when an ACK or a late push arrives.
+    if (!history && (this.newer || (this.older && this.oldest && message.msgId < this.oldest))) return;
+    this.saved.set(message.msgId, {...message, state:'saved'});
+    if (!history && this.saved.size > WINDOW_SIZE) this.trim(false);
+  }
+  trim(keepHead) {
+    const excess = this.saved.size - WINDOW_SIZE;
+    if (excess <= 0) return;
+    const ids = [...this.saved.keys()].sort((a,b)=>a-b);
+    for (const id of keepHead ? ids.slice(WINDOW_SIZE) : ids.slice(0,excess)) this.saved.delete(id);
+    if (keepHead) {
+      this.through = Math.min(this.through,ids[WINDOW_SIZE-1]);
+      this.newer = this.gap = true;
+    } else this.older = true;
   }
   acknowledge(ack) {
     const record = this.outgoing.get(ack.clientMsgId);
@@ -94,51 +119,70 @@ export class Timeline {
       throw Error('历史记录响应不匹配');
     let prior = mode === 'forward' ? this.through : 0;
     for (const m of page.messages) {
-      if (m.msgId <= prior || !sameRoom(m,this,this.me) || !Number.isSafeInteger(m.msgId))
+      if (m.msgId <= Math.max(prior,this.floor) || !sameRoom(m,this,this.me) || !Number.isSafeInteger(m.msgId))
         throw Error('历史记录顺序错误，请重新同步');
       prior = m.msgId;
     }
-    for (const m of page.messages) this.merge(m);
+    if (mode === 'older' && this.oldest && prior >= this.oldest)
+      throw Error('历史记录位置不匹配，请重新同步');
+    for (const m of page.messages) this.merge(m,true);
     if (mode !== 'forward') this.older = page.hasMore;
+    this.trim(mode === 'older');
     if (mode !== 'older') {
       for (const m of page.messages) this.through = Math.max(this.through,m.msgId);
       this.started = true;
     }
   }
-  async sync(fetchPage, firstUnread = 0, show = () => {}) {
+  async sync(fetchPage, firstUnread = 0, show = () => {}, action = 'auto') {
+    if (this.aborted || (this.newer && action === 'auto' && !this.syncing)) return;
     this.dirty = true;
     this.gap = true;
-    if (this.syncing || this.aborted) return;
+    if (this.syncing || this.loading) return;
     this.syncing = true;
+    let budget = MAX_FORWARD_PAGES;
     try {
       do {
         this.dirty = false;
-        if (!this.started) {
+        if (!this.started || action === 'latest') {
           const latest = await fetchPage({});
           if (this.aborted) return;
+          // A jump is an explicit user choice. Never discard a page before its replacement arrives.
+          const jumping = action === 'latest';
+          if (jumping) {
+            this.saved.clear();
+            this.through = 0;
+            this.newer = false;
+            action = 'auto';
+          }
           this.ingest(latest,'latest');
-          // Pull from the oldest unseen record even when new messages raced the first page.
-          const anchor = latest.firstUnreadId || firstUnread;
+          const anchor = jumping ? 0 : latest.firstUnreadId || firstUnread;
           this.separator = anchor;
-          if (anchor && this.older && anchor < this.oldest) this.through = anchor - 1;
-          show();
+          if (anchor && this.older && anchor < this.oldest) {
+            // Do not display the latest page across an unfilled gap.
+            this.through = anchor - 1;
+            this.saved.clear();
+            this.newer = true;
+          } else show();
         }
-        let more;
         do {
           const cursor = this.through;
           const page = await fetchPage({afterMsgId:cursor});
           if (this.aborted) return;
           this.ingest(page,'forward');
-          more = page.hasMore;
-          if (more && cursor >= this.through) throw Error('同步位置没有前进，请重试');
+          if (page.hasMore && cursor >= this.through) throw Error('同步位置没有前进，请重试');
+          this.newer = !!page.hasMore;
           if (page.messages.length) show();
-        } while (more);
+          if (--budget === 0 && (this.newer || this.dirty)) {
+            this.newer = true;
+            return;
+          }
+        } while (this.newer);
       } while (this.dirty);
       this.gap = false;
     } finally { this.syncing = false; }
   }
   get readCandidate() {
-    if (this.gap || this.dirty || this.syncing || this.aborted || this.through <= this.read) return 0;
+    if (this.gap || this.newer || this.loading || this.dirty || this.syncing || this.aborted || this.through <= this.read) return 0;
     return this.through;
   }
 }
@@ -209,7 +253,7 @@ export class Wire {
       else item.resolve(body);
       return;
     }
-    if (['FRIEND_UPDATE','FRIEND_REQ_NOTIFY','STATUS_NOTIFY','MSG_ACK'].includes(frame.type)) this.push(frame.type, body);
+    if (['FRIEND_UPDATE','FRIEND_REQ_NOTIFY','STATUS_NOTIFY','MSG_ACK','GROUP_CHANGED'].includes(frame.type)) this.push(frame.type, body);
   }
   request(type, body = {}, tag = unique(), peer) {
     if (!this.online) return Promise.reject(new RequestError('连接已断开'));

@@ -62,6 +62,7 @@ public class FriendListHandler implements MessageProcessor {
 
         JsonObject payload = new JsonObject();
         payload.add("friends", array);
+        payload.addProperty("friendsOnly", com.chat.config.ProjectConfig.friendsOnly());
         payload.addProperty("pendingRequestCount", snapshot.pending);
         payload.addProperty("unreadTotal", snapshot.unreadTotal);
         payload.addProperty("friendsUnreadTotal", friends.stream()

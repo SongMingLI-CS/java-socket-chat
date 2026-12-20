@@ -20,6 +20,11 @@ public final class MessageDao {
     private static final String FIELDS = "msg_id,from_id,to_id,content,client_msg_id,msg_type,send_time,is_read";
     private static final String ONLY_COLD =
             " AND NOT EXISTS (SELECT 1 FROM messages hot WHERE hot.msg_id=m.msg_id)";
+    // An archived ID below the smallest hot ID cannot overlap. Do not assume the rest
+    // are disjoint: a restore can interleave IDs and a partial copy can duplicate them.
+    private static final String SUMMARY_COLD =
+            " AND (m.msg_id < COALESCE((SELECT MIN(msg_id) FROM messages),9223372036854775807)"
+            + " OR NOT EXISTS (SELECT 1 FROM messages hot WHERE hot.msg_id=m.msg_id))";
 
     public static final class Receipt {
         public final Message message;
@@ -58,11 +63,17 @@ public final class MessageDao {
         return id;
     }
 
-    static void requireMember(Connection c, String me, String group) throws SQLException {
-        if (scalar(c, "SELECT 1 FROM group_members WHERE group_id=? AND qq_id=? FOR SHARE",
-                Long.parseLong(group), me) == null) {
+    static long requireMember(Connection c, String me, String group) throws SQLException {
+        String floor = scalar(c, "SELECT visible_after_msg_id FROM group_members WHERE group_id=? AND qq_id=? FOR SHARE",
+                Long.parseLong(group), me);
+        if (floor == null || Long.parseLong(floor) < 0) {
             throw new ValidationException(ErrorCode.FORBIDDEN, "没有该群的访问权限");
         }
+        return Long.parseLong(floor);
+    }
+
+    private static void requireVisible(long id, long floor) {
+        if (id <= floor) throw new ValidationException(ErrorCode.FORBIDDEN, "该消息不在本次入群范围内");
     }
 
     static void guard(Connection c, String key) throws SQLException {
@@ -90,19 +101,23 @@ public final class MessageDao {
             // Acquire locks before making a consistent read. The snapshot must include the previous commit.
             guard(c, "send:" + me);
             guard(c, group ? "g:" + to : pair(me, to));
-            if (group) requireMember(c, me, to);
+            long floor = group ? requireMember(c, me, to) : 0;
             Message prior = lookup(c, me, key);
             if (prior != null) {
+                if (prior.isGroupMessage()) requireVisible(prior.getMsgId(), requireMember(c, me, prior.getToId()));
                 if (!to.equals(prior.getToId()) || !type.equals(prior.getMsgType())
                         || !text.equals(prior.getContent())) {
                     throw new ValidationException(ErrorCode.CONFLICT, "该发送编号已用于另一条消息");
                 }
                 return new Receipt(prior, false, List.of());
             }
+            // Old private receipts remain queryable. Only new writes require a current friendship.
+            if (!group) FriendDao.requireMutual(c, me, List.of(to));
             LocalDateTime now = LocalDateTime.now().withNano(0);
             update(c, "INSERT INTO messages(from_id,to_id,content,client_msg_id,msg_type,send_time,is_read) "
                     + "VALUES(?,?,?,?,?,?,0)", me, to, text, key, type, Timestamp.valueOf(now));
             long id = Long.parseLong(scalar(c, "SELECT LAST_INSERT_ID()"));
+            if (group) requireVisible(id, floor);
             if (key != null) {
                 update(c, "INSERT INTO message_request(from_id,client_key,msg_id,msg_type,to_id,saved_at) "
                         + "VALUES(?,?,?,?,?,?)", me, bytes(key), id, type, to, Timestamp.valueOf(now));
@@ -139,7 +154,8 @@ public final class MessageDao {
     public Message status(String me, String key) {
         return transaction(c -> {
             Message found = lookup(c, me, key);
-            if (found != null && found.isGroupMessage()) requireMember(c, me, found.getToId());
+            if (found != null && found.isGroupMessage())
+                requireVisible(found.getMsgId(), requireMember(c, me, found.getToId()));
             return found;
         });
     }
@@ -169,10 +185,9 @@ public final class MessageDao {
         String to = peer(target, group);
         int size = limit <= 0 ? DEFAULT_PAGE_SIZE : Math.min(limit, MAX_PAGE_SIZE);
         return transaction(c -> {
-            if (group) requireMember(c, me, to);
+            long floor = group ? requireMember(c, me, to) : 0;
             String scope = group
-                    ? "m.msg_type='GROUP_CHAT' AND m.to_id=? AND EXISTS (SELECT 1 FROM group_members gm "
-                        + "WHERE gm.group_id=? AND gm.qq_id=?)"
+                    ? "m.msg_type='GROUP_CHAT' AND m.to_id=? AND m.msg_id>?"
                     : "m.msg_type='PRIVATE_CHAT' AND ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))";
             String range = after != null ? " AND m.msg_id>?" : before != null ? " AND m.msg_id<?" : "";
             String order = " ORDER BY msg_id " + (after != null ? "ASC" : "DESC") + " LIMIT " + (size + 1);
@@ -181,7 +196,7 @@ public final class MessageDao {
                     + scope + range + ONLY_COLD + order + ")" + order;
             List<Object> args = new ArrayList<>();
             for (int i = 0; i < 2; i++) {
-                if (group) Collections.addAll(args, to, Long.parseLong(to), me);
+                if (group) Collections.addAll(args, to, floor);
                 else Collections.addAll(args, me, to, to, me);
                 if (!range.isEmpty()) args.add(after == null ? before : after);
             }
@@ -211,7 +226,7 @@ public final class MessageDao {
         query += group ? "JOIN group_members gm ON gm.group_id=? AND gm.qq_id=? "
                 + "LEFT JOIN group_read gr ON gr.group_id=gm.group_id AND gr.qq_id=gm.qq_id "
                 + "WHERE m.msg_type='GROUP_CHAT' AND m.to_id=? AND m.from_id<>? "
-                + "AND m.msg_id>COALESCE(gr.last_msg_id,0)"
+                + "AND m.msg_id>GREATEST(gm.visible_after_msg_id,COALESCE(gr.last_msg_id,0))"
                 : "WHERE m.msg_type='PRIVATE_CHAT' AND m.to_id=? AND m.from_id=? AND m.is_read=0";
         return query + (cold ? ONLY_COLD : "");
     }
@@ -231,7 +246,7 @@ public final class MessageDao {
     public int markRead(String me, String target, boolean group, long id) {
         String to = peer(target, group);
         return transaction(c -> {
-            if (group) requireMember(c, me, to);
+            if (group) requireVisible(id, requireMember(c, me, to));
             String filter = group ? "msg_type='GROUP_CHAT' AND to_id=?"
                     : "msg_type='PRIVATE_CHAT' AND ((from_id=? AND to_id=?) OR (from_id=? AND to_id=?))";
             Object[] args = group ? new Object[]{id, to, id, to}
@@ -265,19 +280,24 @@ public final class MessageDao {
 
     // Keep per-contact counts even for muted conversations. Global badges use the visible scope.
     private static String unseen(String table, boolean cold) {
-        String extra = cold ? ONLY_COLD : "";
-        return "SELECT 0 AS grp,m.from_id AS peer FROM " + table + " m WHERE m.to_id=? "
-                + "AND m.is_read=0 AND m.msg_type='PRIVATE_CHAT'" + extra
-                + " UNION ALL SELECT 1,m.to_id FROM group_members gm JOIN " + table + " m "
-                + "ON m.msg_type='GROUP_CHAT' AND m.to_id=CAST(gm.group_id AS CHAR CHARACTER SET utf8mb4) "
+        String extra = cold ? SUMMARY_COLD : "";
+        // A nearly caught-up hot group can use the receiver/cursor path. Forcing the
+        // covering index on this branch made MySQL read every already-seen group row.
+        String roomHint = cold ? " FORCE INDEX(idx_inbox)" : " IGNORE INDEX(idx_inbox,idx_outbox)";
+        return "SELECT 0 AS grp,m.from_id AS peer,COUNT(*) AS pending_count FROM " + table
+                + " m FORCE INDEX(idx_inbox) WHERE m.to_id=? AND m.is_read=0 AND m.msg_type='PRIVATE_CHAT'"
+                + extra + " GROUP BY m.from_id"
+                + " UNION ALL SELECT 1,m.to_id,COUNT(*) FROM group_members gm JOIN " + table + " m" + roomHint
+                + " ON m.msg_type='GROUP_CHAT' AND m.to_id=CAST(gm.group_id AS CHAR CHARACTER SET utf8mb4) "
                 + "COLLATE utf8mb4_unicode_ci LEFT JOIN group_read gr ON gr.group_id=gm.group_id "
                 + "AND gr.qq_id=gm.qq_id WHERE gm.qq_id=? AND m.from_id<>? "
-                + "AND m.msg_id>COALESCE(gr.last_msg_id,0)" + extra;
+                + "AND m.msg_id>GREATEST(gm.visible_after_msg_id,COALESCE(gr.last_msg_id,0))"
+                + extra + " GROUP BY m.to_id";
     }
 
     static Unread unread(Connection c, String me) throws SQLException {
         String sql = "WITH pending AS (" + unseen("messages",false) + " UNION ALL "
-                + unseen("messages_archive",true) + "), counts AS (SELECT grp,peer,COUNT(*) AS n "
+                + unseen("messages_archive",true) + "), counts AS (SELECT grp,peer,SUM(pending_count) AS n "
                 + "FROM pending GROUP BY grp,peer) SELECT s.*,p.hidden,p.muted FROM counts s "
                 + "LEFT JOIN conversation_pref p ON p.user_id=? AND p.is_group=s.grp AND p.peer_id=s.peer";
         Unread result = new Unread();
@@ -300,22 +320,31 @@ public final class MessageDao {
         return read(c -> Math.toIntExact(unread(c, me).total));
     }
 
-    // Restrict rows before aggregation. No profile, member or unread queries in the result loop.
+    // Restrict rows before aggregation. Carry only one summary per peer and direction.
+    // The group tail includes the user's own messages, the unread count does not.
     private static String visible(String table, boolean cold) {
-        String extra = cold ? ONLY_COLD : "";
-        return "SELECT 0 AS grp,IF(m.from_id=?,m.to_id,m.from_id) AS peer,m.msg_id,"
-                + "(m.to_id=? AND m.is_read=0) AS unseen FROM " + table + " m WHERE "
-                + "m.msg_type='PRIVATE_CHAT' AND (m.from_id=? OR m.to_id=?)" + extra
-                + " UNION ALL SELECT 1,m.to_id,m.msg_id,(m.from_id<>? AND m.msg_id>COALESCE(gr.last_msg_id,0)) "
-                + "FROM group_members gm JOIN " + table + " m ON m.msg_type='GROUP_CHAT' "
+        String extra = cold ? SUMMARY_COLD : "";
+        String unread = "m.from_id<>? AND m.msg_id>COALESCE(gr.last_msg_id,0)";
+        return "SELECT 0 AS grp,m.to_id AS peer,0 AS membership_id,MAX(m.msg_id) AS last_id,"
+                + "0 AS unread,NULL AS first_unread FROM " + table + " m FORCE INDEX(idx_outbox) "
+                + "WHERE m.msg_type='PRIVATE_CHAT' AND m.from_id=? AND m.to_id<>?" + extra + " GROUP BY m.to_id"
+                + " UNION ALL SELECT 0,m.from_id,0,MAX(m.msg_id),SUM(m.is_read=0),MIN(IF(m.is_read=0,m.msg_id,NULL)) "
+                + "FROM " + table + " m FORCE INDEX(idx_inbox) WHERE m.msg_type='PRIVATE_CHAT' AND m.to_id=?"
+                + extra + " GROUP BY m.from_id"
+                + " UNION ALL SELECT 1,m.to_id,gm.membership_id,MAX(m.msg_id),SUM(" + unread + "),"
+                + "MIN(IF(" + unread + ",m.msg_id,NULL)) FROM group_members gm "
+                + "LEFT JOIN group_read gr ON gr.group_id=gm.group_id AND gr.qq_id=gm.qq_id "
+                + "JOIN " + table + " m FORCE INDEX(idx_inbox) ON m.msg_type='GROUP_CHAT' "
                 + "AND m.to_id=CAST(gm.group_id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci "
-                + "LEFT JOIN group_read gr ON gr.group_id=gm.group_id AND gr.qq_id=gm.qq_id WHERE gm.qq_id=?" + extra;
+                + "WHERE gm.qq_id=? AND m.msg_id>gm.visible_after_msg_id" + extra
+                + " GROUP BY m.to_id,gm.membership_id";
     }
 
     public List<Conversation> findConversations(String me) {
         String sql = "WITH visible AS (" + visible("messages", false) + " UNION ALL "
-                + visible("messages_archive", true) + "), summaries AS (SELECT grp,peer,MAX(msg_id) AS last_id,"
-                + "SUM(unseen) AS unread,MIN(IF(unseen,msg_id,NULL)) AS first_unread FROM visible GROUP BY grp,peer) "
+                + visible("messages_archive", true) + "), summaries AS (SELECT grp,peer,MAX(membership_id) AS membership_id,"
+                + "MAX(last_id) AS last_id,SUM(unread) AS unread,MIN(first_unread) AS first_unread "
+                + "FROM visible WHERE last_id IS NOT NULL GROUP BY grp,peer) "
                 + "SELECT s.*,COALESCE(h.from_id,a.from_id) AS author,COALESCE(h.content,a.content) AS body,"
                 + "COALESCE(h.send_time,a.send_time) AS sent,COALESCE(u.nickname,g.name,s.peer) AS title,"
                 + "u.avatar_url,p.pinned,p.hidden,p.muted,au.nickname AS author_name FROM summaries s "
@@ -335,6 +364,7 @@ public final class MessageDao {
                     v.setPeerName(r.getString("title"));
                     v.setAvatarUrl(r.getString("avatar_url"));
                     v.setGroup(r.getBoolean("grp"));
+                    v.setMembershipId(r.getLong("membership_id"));
                     v.setLastMsgId(r.getLong("last_id"));
                     v.setLastFromMe(me.equals(r.getString("author")));
                     v.setLastAuthor(r.getString("author_name"));

@@ -1,4 +1,4 @@
-# 轻语 1.4.0 · UTF-8 配置样例
+# 轻语 1.5.0 · UTF-8 配置样例
 # 复制为 config/chat.properties 后使用，仅填写本机测试库。真实文件已被 Git 忽略。
 # 系统属性 > 环境变量 > 指定配置文件 > config/chat.properties > config/db.properties > 默认值
 # 环境变量全大写，将点和连字符替换成下划线，驼峰处不插入下划线。
@@ -38,6 +38,12 @@ chat.server.stopOnEof=false
 # 留空仅允许当前内置 HTTP 端口对应的 localhost 与 127.0.0.1。
 # 显式填写时用英文逗号分隔完整的来源，包含协议和非默认端口，不加路径或末尾斜杠。
 chat.security.allowedOrigins=
+# 发新私信、建群或邀请均要求双方为好友。仅旧版本机演示可显式设置为 false。
+chat.security.friendsOnly=true
+# 默认不信任转发头。启用受信代理时必须关闭 TCP、仅允许 HTTPS 来源，
+# 另在私有环境提供 CHAT_SECURITY_PROXYSECRET，使用 32 字节以上随机数的无填充 Base64URL。
+# 清除转发头，代理自行覆盖 X-Chat-Proxy 和 X-Chat-Client。详见 README。
+chat.security.trustedProxy=false
 chat.security.sourcePerMinute=60
 chat.security.tokenTtlHours=168
 chat.security.passwordMinLength=6
@@ -48,3 +54,5 @@ chat.log.level=INFO
 chat.maintenance.archiveEnabled=false
 chat.maintenance.archiveAfterDays=30
 chat.maintenance.archiveBatchLimit=500
+# 单位为秒，范围 5–86400。短周期只用于独立实验。
+chat.maintenance.archiveIntervalSeconds=3600

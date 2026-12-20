@@ -227,6 +227,7 @@ class ChatEndToEndTest {
 
         try (TestClient clientA = newClient()) {
             login(clientA, sender, "pw123456");
+            new com.chat.dao.FriendDao().addFriendship(sender, receiver);
             clientA.sendChat("PRIVATE_CHAT", receiver, "离线消息内容", "e2e-" + RUN + "-offline");
             JsonObject ack = clientA.awaitType("MSG_ACK", 5000);
             assertNotNull(ack, "接收方离线时发送方仍应得到落库回执");
@@ -312,11 +313,15 @@ class ChatEndToEndTest {
         try (TestClient viewer = newClient(); TestClient sender = newClient()) {
             registerAndLogin(viewer, me, "成员", pass);
             registerAndLogin(sender, other, "私聊对象", pass);
-            sender.sendChat("PRIVATE_CHAT", me, "陌生人的消息", "unread-direct");
+            sender.sendChat("PRIVATE_CHAT", me, "未加好友", "stranger");
+            assertEquals("FRIEND_REQUIRED",payloadOf(sender.awaitType("ERROR",4000)).get("code").getAsString());
+            new com.chat.dao.FriendDao().addFriendship(me, other);
+            sender.sendChat("PRIVATE_CHAT", me, "好友期间的消息", "unread-direct");
             sender.awaitType("MSG_ACK", 4000);
             String group = String.valueOf(new com.chat.dao.ChatGroupDao().create("群",other,java.util.List.of(me)));
             sender.sendChat("GROUP_CHAT", group, "小组消息", "unread-group");
             sender.awaitType("MSG_ACK", 4000);
+            new com.chat.dao.FriendDao().removeFriendship(me,other);
             viewer.sendBusiness("FRIEND_LIST_REQ", "{}");
             JsonObject first = payloadOf(viewer.awaitType("FRIEND_LIST_RESP", 4000));
             assertEquals(0, first.getAsJsonArray("friends").size());
@@ -345,6 +350,7 @@ class ChatEndToEndTest {
         try (TestClient first = newClient(); TestClient second = newClient(); TestClient other = newClient()) {
             registerAndLogin(first, me, "甲", pass);
             registerAndLogin(other, peer, "乙", pass);
+            new com.chat.dao.FriendDao().addFriendship(me,peer);
             first.sendBusiness("LOGIN_REQ", com.chat.protocol.Json.toJson(
                     java.util.Map.of("username",peer,"password",pass)));
             assertEquals("CONFLICT",payloadOf(first.awaitType("LOGIN_RESP",4000)).get("code").getAsString());
@@ -378,6 +384,8 @@ class ChatEndToEndTest {
             registerAndLogin(setup,me,"TCP",pass);
             registerAndLogin(web,peer,"网页",pass);
             registerAndLogin(nonMember,third,"无权限",pass);
+            new com.chat.dao.FriendDao().addFriendship(me,peer);
+            new com.chat.dao.FriendDao().addFriendship(third,peer);
             java.util.concurrent.CompletableFuture<Void> finished = java.util.concurrent.CompletableFuture.runAsync(()->{
                 try { new ClientHandler(listener.accept()).run(); }
                 catch (java.io.IOException e) { throw new java.util.concurrent.CompletionException(e); }
@@ -430,6 +438,8 @@ class ChatEndToEndTest {
             registerAndLogin(a,owner,"发信",pass);
             registerAndLogin(slow,blocked,"暂停",pass);
             registerAndLogin(b,reader,"接收",pass);
+            new com.chat.dao.FriendDao().addFriendship(owner,reader);
+            new com.chat.dao.FriendDao().addFriendship(owner,blocked);
             String group = Long.toString(new com.chat.dao.ChatGroupDao().create(
                     "本机排队",owner,List.of(blocked,reader)));
             slow.paused = true;

@@ -143,9 +143,9 @@ def main():
             results = list(ex.map(lambda _: command(s, ["--migrate"], True), [0, 1]))
         check("simultaneous migration clients", all(results))
         check(
-            "complete v14 manifest",
+            "complete v18 manifest",
             sql("select group_concat(version order by version) from schema_version")
-            == "1,5,6,7,8,9,10,11,12,13,14",
+            == "1,5,6,7,8,9,10,11,12,13,14,15,16,17,18",
         )
         check(
             "legacy key coverage",
@@ -171,6 +171,40 @@ def main():
             command(s, ["--migrate"], True),
         )
         check("repeat no-op schema check", command(s, ["--verify-db"], True))
+        sql("ALTER TABLE messages ALTER INDEX idx_inbox INVISIBLE")
+        check(
+            "invisible hinted index stops service",
+            command(s, ["--verify-db"], False, "unusable inbox index: messages"),
+        )
+        sql("ALTER TABLE messages ALTER INDEX idx_inbox VISIBLE")
+        sql(
+            "DELETE FROM schema_version WHERE version=18; ALTER TABLE messages_archive DROP INDEX idx_outbox"
+        )
+        check(
+            "incomplete archive ALTER is not stamped",
+            command(
+                s, ["--migrate"], False, "unexpected index: messages_archive.idx_outbox"
+            )
+            and sql("SELECT MAX(version) FROM schema_version") == "17",
+        )
+        sql(
+            "ALTER TABLE messages_archive ADD INDEX idx_outbox(msg_type,to_id,from_id,msg_id)"
+        )
+        check(
+            "wrong archive index order is not stamped",
+            command(
+                s, ["--migrate"], False, "unexpected index: messages_archive.idx_outbox"
+            )
+            and sql("SELECT MAX(version) FROM schema_version") == "17",
+        )
+        sql(
+            "ALTER TABLE messages_archive DROP INDEX idx_outbox, ADD INDEX idx_outbox(msg_type,from_id,to_id,msg_id)"
+        )
+        check("resume after verified V18 repair", command(s, ["--migrate"], True))
+        check(
+            "all version stamps after retry",
+            sql("SELECT COUNT(*) FROM schema_version") == "15",
+        )
         sql("update message_request set to_id='1' where msg_id=3")
         check(
             "mismatched archived receipt detected",
@@ -222,11 +256,11 @@ def main():
         sql("DELETE FROM group_creation")
         check("audit succeeds after fixture repair", command(s, ["--verify-db"], True))
         sql(
-            "INSERT INTO schema_version(version,description,checksum) VALUES(15,'later',repeat('a',64))"
+            "INSERT INTO schema_version(version,description,checksum) VALUES(99,'later',repeat('a',64))"
         )
         check("stop on unsupported version", command(s, ["--migrate"], False))
         sql(
-            "delete from schema_version where version=15;update schema_version set checksum=null where version=1"
+            "delete from schema_version where version=99;update schema_version set checksum=null where version=1"
         )
         check("unverified baseline blocked", command(s, ["--migrate"], False))
         sql("update schema_version set checksum=repeat('0',64) where version=1")
@@ -253,6 +287,10 @@ def main():
             ("CHAT_SERVER_SOCKET_PORT", "0"),
             ("CHAT_SERVER_WS_PORT", "unreadable"),
             ("CHAT_SECURITY_ALLOWEDORIGINS", "*"),
+            ("CHAT_SECURITY_TRUSTEDPROXY", "true"),
+            ("CHAT_SECURITY_PROXYSECRET", "lab_invalid_value"),
+            ("CHAT_MAINTENANCE_ARCHIVEINTERVALSECONDS", "4"),
+            ("CHAT_SECURITY_FRIENDSONLY", "typo"),
             ("CHAT_SECURITY_ALLOWEDORIGINS", "https://example.invalid/path"),
         ]:
             not_ready = Server(d, more={setting: value})
@@ -262,6 +300,33 @@ def main():
             check(
                 "invalid " + setting + (" path" if "/" in value else ""),
                 command(not_ready, [], False, "stage=configuration"),
+            )
+        for label, extra in [
+            (
+                "HTTPS refuses legacy contact policy",
+                {"CHAT_SECURITY_FRIENDSONLY": "false"},
+            ),
+            (
+                "trusted proxy requires managed credential",
+                {
+                    "CHAT_SECURITY_TRUSTEDPROXY": "true",
+                    "CHAT_SERVER_SOCKET_ENABLED": "false",
+                },
+            ),
+            (
+                "trusted proxy requires disabled native socket",
+                {
+                    "CHAT_SECURITY_TRUSTEDPROXY": "true",
+                    "CHAT_SECURITY_PROXYSECRET": "a" * 48,
+                },
+            ),
+        ]:
+            config = {
+                "CHAT_SECURITY_ALLOWEDORIGINS": "https://example.invalid",
+                **extra,
+            }
+            check(
+                label, command(Server(d, more=config), [], False, "stage=configuration")
             )
         d.sql(
             "ALTER TABLE message_request DROP INDEX msg_id, ADD KEY msg_id(msg_id)",

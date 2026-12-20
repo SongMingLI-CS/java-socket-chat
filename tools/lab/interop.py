@@ -113,6 +113,14 @@ def run(s, b, errors):
         c.send("login termuser " + pw)
         c.wait("登录成功 termuser")
         passed("native executable registers and signs in on isolated TCP")
+        c.send("send webuser 好友门槛")
+        c.wait("请先互加好友")
+        assert sql("SELECT COUNT(*) FROM messages") == "0"
+        sql(
+            "INSERT INTO friends(user_id,friend_id) VALUES ('termuser','webuser'),('webuser','termuser')"
+        )
+        refresh_app(p)
+        idle(p)
         first = '{"课表":"中文 and English 👋"}'
         c.send("send webuser " + first)
         tag = c.wait("等待服务器确认").split()[-1]
@@ -143,6 +151,9 @@ def run(s, b, errors):
     q = hooked(b, errors)
     q.goto(flow.url)
     login(q, "termuser", pw)
+    sql("DELETE FROM friends")
+    refresh_app(p)
+    idle(p)
     add(p, "termuser", "一起上课吧")
     accept(q, "一起上课吧")
     click(p, "#contacts")
@@ -239,6 +250,74 @@ def run(s, b, errors):
         idle(q)
         room(q, "g:1")
         latest(q, "这是群回复")
+
+    # All roster actions below go over the real console protocol, including stale versions.
+    def change(console, command, expected):
+        console.send(command)
+        key = console.wait("成员操作号 ").split()[-1]
+        assert re.fullmatch("[a-f0-9-]{36}", key)
+        console.wait(expected)
+        return key
+
+    with Console(s) as owner, Console(s) as guest:
+        guest.send("register newguest " + pw + " 新成员")
+        guest.wait("注册成功")
+        guest.send("login newguest " + pw)
+        guest.wait("登录成功 newguest")
+        owner.send("login webuser " + pw)
+        owner.wait("登录成功 webuser")
+        owner.send("groups")
+        owner.wait("群 1 复习小组")
+        owner.send("members 1")
+        owner.wait("名单版本 0")
+        owner.wait("成员 webuser")
+        owner.wait("成员 termuser")
+        rejected = change(owner, "invite 1 newguest 0", "好友")
+        owner.send("change " + rejected)
+        owner.wait("暂未查到该操作")
+        assert sql("SELECT COUNT(*) FROM group_changes") == "0"
+        sql(
+            "INSERT INTO friends(user_id,friend_id) VALUES ('newguest','webuser'),('webuser','newguest')"
+        )
+        accepted = change(owner, "invite 1 newguest 0", "操作已保存，版本 1")
+        owner.send("change " + accepted)
+        owner.wait("操作已保存，版本 1")
+        guest.wait("群成员已变更")
+        guest.send("change " + accepted)
+        guest.wait("暂未查到该操作")
+        guest.send("members 1")
+        guest.wait("名单版本 1")
+        guest.wait("成员 newguest")
+        change(guest, "remove 1 termuser 1", "只有群主可管理成员")
+        change(owner, "remove 1 newguest 0", "名单已变更")
+        assert sql("SELECT COUNT(*) FROM group_members WHERE group_id=1") == "3"
+        passed(
+            "CLI members, friends-only invitation, private operation receipts and stale roster rejection"
+        )
+        owner.send("group 1 新成员可见")
+        owner.wait("已保存 #")
+        guest.wait("[webuser] 新成员可见")
+        change(owner, "remove 1 newguest 1", "操作已保存，版本 2")
+        guest.wait("群成员已变更")
+        change(owner, "invite 1 newguest 2", "操作已保存，版本 3")
+        guest.wait("群成员已变更")
+        owner.send("group 1 再次入群可见")
+        owner.wait("已保存 #")
+        guest.wait("[webuser] 再次入群可见")
+        guest.send("ghistory 1")
+        # The first webuser history line must already be the post-rejoin one.
+        assert guest.wait("webuser  ") == "webuser  再次入群可见"
+        left = change(guest, "leave 1 3", "操作已保存，版本 4")
+        owner.wait("群成员已变更")
+        guest.send("change " + left)
+        guest.wait("操作已保存，版本 4")
+        owner.send("members 1")
+        owner.wait("名单版本 4")
+        assert sql("SELECT COUNT(*) FROM group_members WHERE group_id=1") == "2"
+        assert sql("SELECT COUNT(*) FROM group_changes") == "4"
+        passed(
+            "CLI removal and rejoin start a new history window; voluntary leave remains verifiable"
+        )
     assert not errors
     passed("clean browser console across native and WebSocket session changes")
 

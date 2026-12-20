@@ -32,6 +32,13 @@ public class ChatGroup {
 
     /** 成员数量（联表聚合补充，非本表字段）。 */
     private int memberCount;
+    private long membershipId;
+    private long visibleAfterMsgId;
+
+    public long getMembershipId() { return membershipId; }
+    public void setMembershipId(long value) { membershipId = value; }
+    public long getVisibleAfterMsgId() { return visibleAfterMsgId; }
+    public void setVisibleAfterMsgId(long value) { visibleAfterMsgId = value; }
 
     public Long getGroupId() {
         return groupId;

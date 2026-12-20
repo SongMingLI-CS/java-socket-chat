@@ -111,6 +111,59 @@ class TrafficTest {
         }
     }
 
+    private static final class BufferedPeer extends Outbound {
+        final AtomicInteger writes = new AtomicInteger();
+        final CountDownLatch started = new CountDownLatch(1);
+        final CountDownLatch stopped = new CountDownLatch(1);
+        volatile boolean pending = true;
+        @Override protected boolean asynchronous() { return true; }
+        @Override protected boolean buffered() { return pending; }
+        @Override protected Packet encode(ChatMessage ignored) {
+            return new Packet(256, () -> {
+                writes.incrementAndGet();
+                started.countDown();
+            });
+        }
+        @Override protected void disconnect(boolean graceful) { stopped.countDown(); }
+    }
+
+    @Test void webBurstSurvivesTwoHundredConcurrentTransportBuffers() throws Exception {
+        long oldBytes = Outbound.pendingBytes(), oldRejected = Outbound.rejectedCount();
+        java.util.List<BufferedPeer> peers = new java.util.ArrayList<>();
+        try {
+            for (int i = 0; i < 200; i++) {
+                BufferedPeer peer = new BufferedPeer();
+                peers.add(peer);
+                peer.send(new ChatMessage());
+                peer.send(new ChatMessage());
+                peer.finish();
+            }
+            for (BufferedPeer peer : peers) {
+                assertTrue(peer.started.await(2, TimeUnit.SECONDS), "a buffered peer blocked another connection");
+                assertEquals(1, peer.writes.get(), "second frame left before the first buffer drained");
+            }
+            assertEquals(oldBytes + 200 * 512, Outbound.pendingBytes());
+            assertEquals(oldRejected, Outbound.rejectedCount());
+            // An independent native connection must still have access to its writer.
+            Receiver nativePeer = new Receiver();
+            nativePeer.writer.countDown();
+            nativePeer.send(new ChatMessage());
+            nativePeer.finish();
+            assertTrue(nativePeer.stopped.await(1, TimeUnit.SECONDS));
+            peers.get(0).close(); // cancel a scheduled check without releasing the budget twice
+            for (BufferedPeer peer : peers) peer.pending = false;
+            for (int i = 0; i < peers.size(); i++) {
+                BufferedPeer peer = peers.get(i);
+                assertTrue(peer.stopped.await(2, TimeUnit.SECONDS));
+                assertEquals(i == 0 ? 1 : 2, peer.writes.get());
+            }
+            assertEquals(oldBytes, Outbound.pendingBytes());
+            assertEquals(oldRejected, Outbound.rejectedCount());
+        } finally {
+            for (BufferedPeer peer : peers) peer.close();
+        }
+    }
+
     @Test void finalFramesDrainExactlyOnceBeforeClose() throws Exception {
         Receiver receiver = new Receiver();
         try {

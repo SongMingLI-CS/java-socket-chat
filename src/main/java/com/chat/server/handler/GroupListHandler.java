@@ -54,6 +54,8 @@ public class GroupListHandler implements MessageProcessor {
             item.addProperty("name", group.getName());
             item.addProperty("ownerId", group.getOwnerId());
             item.addProperty("memberCount", group.getMemberCount());
+            item.addProperty("membershipId", Long.toString(group.getMembershipId()));
+            item.addProperty("visibleAfterMsgId", group.getVisibleAfterMsgId());
             item.addProperty("isOwner", me.equals(group.getOwnerId()));
             array.add(item);
         }

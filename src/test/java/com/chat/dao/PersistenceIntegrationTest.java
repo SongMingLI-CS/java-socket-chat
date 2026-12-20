@@ -75,6 +75,12 @@ class PersistenceIntegrationTest {
             fixture.setPassword("disabled");
             assertTrue(userDao.save(fixture));
         }
+        FriendDao friends = new FriendDao();
+        friends.addFriendship(userA,userB);
+        for (String pair : List.of("h1:h2","r1:r2","c1:c2","c1:c3","ar1:ar2")) {
+            String[] ids = pair.split(":");
+            friends.addFriendship(RUN + ids[0], RUN + ids[1]);
+        }
     }
 
     private static User newUser(String qqId, String nickname) {
@@ -381,6 +387,7 @@ class PersistenceIntegrationTest {
         userDao.save(newUser(owner, "群主"));
         userDao.save(newUser(member, "群成员"));
 
+        new FriendDao().addFriendship(owner,member);
         long groupId = dao.create("测试群-" + RUN, owner, Arrays.asList(member, owner));
         assertTrue(groupId > 0);
 

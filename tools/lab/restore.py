@@ -133,7 +133,7 @@ def run():
             equivalent(d, "chat_demo_test", "after_test"),
         )
         stage = Server(d, more=d.config("after_test"))
-        check("migrate restored V10 to V14", command(stage, ["--migrate"], True))
+        check("migrate restored V10 to V18", command(stage, ["--migrate"], True))
         check("full audit before new writes", command(stage, ["--verify-db"], True))
 
         def stage_sql(q):
@@ -163,12 +163,12 @@ def run():
         after = dump(d, "after_test")
         restore(d, "recovered_test", after)
         check(
-            "V14 full restore preserves twelve projections",
+            "V18 full restore preserves twelve projections",
             equivalent(d, "after_test", "recovered_test"),
         )
         restored = Server(d, more=d.config("recovered_test"))
         check(
-            "recovered V14 passes full audit", command(restored, ["--verify-db"], True)
+            "recovered V18 passes full audit", command(restored, ["--verify-db"], True)
         )
         restore(d, "rollback_test", old)
         check(
@@ -176,7 +176,7 @@ def run():
             equivalent(d, "chat_demo_test", "rollback_test"),
         )
         check(
-            "V10 copy lacks the V14 delta; independent upgraded copy still has it",
+            "V10 copy lacks the V18 delta; independent upgraded copy still has it",
             d.sql("SELECT COUNT(*) FROM messages WHERE msg_id=321", "rollback_test")
             == "0"
             and d.sql(

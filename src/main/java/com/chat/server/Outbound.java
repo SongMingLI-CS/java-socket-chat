@@ -24,6 +24,10 @@ public abstract class Outbound implements Session {
             r -> daemon(r, "chat-deadlines"));
     private static final ExecutorService WRITERS = new ThreadPoolExecutor(0, 64, 30, TimeUnit.SECONDS,
             new SynchronousQueue<>(), r -> daemon(r, "chat-writer"));
+    // A WebSocket send hands off to a selector. A busy transport must not pin a native writer.
+    // There is at most one queued write task or pending flush check per active session.
+    private static final ThreadPoolExecutor ASYNC = new ThreadPoolExecutor(4, 4, 30, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(256), r -> daemon(r, "chat-ws-write"));
     static { TIMERS.setRemoveOnCancelPolicy(true); }
 
     private final Deque<Packet> queue = new ArrayDeque<>();
@@ -31,6 +35,7 @@ public abstract class Outbound implements Session {
     private boolean closed;
     private long bytes;
     private ScheduledFuture<?> watchdog;
+    private ScheduledFuture<?> flushCheck;
 
     private static Thread daemon(Runnable r, String name) {
         Thread t = new Thread(r, name);
@@ -62,6 +67,7 @@ public abstract class Outbound implements Session {
 
     protected abstract Packet encode(ChatMessage frame) throws IOException;
     protected abstract void disconnect(boolean graceful);
+    protected boolean asynchronous() { return false; }
     protected boolean buffered() { return false; }
 
     @Override
@@ -77,7 +83,7 @@ public abstract class Outbound implements Session {
                     ACTIVE.add(this);
                     watchdog = TIMERS.scheduleWithFixedDelay(this::expire, 1, 1, TimeUnit.SECONDS);
                     try {
-                        WRITERS.execute(this::drain);
+                        dispatch();
                         return;
                     } catch (RejectedExecutionException ignored) {
                         // The same overload path releases every reservation below.
@@ -102,36 +108,58 @@ public abstract class Outbound implements Session {
         close();
     }
 
+    private void dispatch() {
+        (asynchronous() ? ASYNC : WRITERS).execute(this::drain);
+    }
+
+    // The selector has accepted this packet. Keep it charged until its buffer drains.
+    private synchronized void checkLater() {
+        if (!closed) flushCheck = TIMERS.schedule(this::checkFlush, 2, TimeUnit.MILLISECONDS);
+    }
+
+    private void checkFlush() {
+        try {
+            synchronized (this) { if (closed) return; }
+            if (buffered()) checkLater();
+            else if (flushed()) dispatch();
+        } catch (RejectedExecutionException full) {
+            REJECTED.increment();
+            close();
+        } catch (RuntimeException broken) {
+            close();
+        }
+    }
+
+    /** Returns true only if a subsequent packet still needs to be written. */
+    private boolean flushed() {
+        synchronized (this) {
+            if (closed) return false;
+            int size = queue.removeFirst().size;
+            bytes -= size;
+            BYTES.addAndGet(-size);
+            if (!queue.isEmpty()) return true;
+            ACTIVE.remove(this);
+            watchdog.cancel(false);
+            if (!closing) return false;
+        }
+        terminate(true);
+        return false;
+    }
+
     private void drain() {
         try {
-            for (;;) {
+            do {
                 Packet next;
                 synchronized (this) {
                     if (closed) return;
                     next = queue.getFirst();
                 }
                 next.write.run();
-                // The library has its own transport buffer. Never enqueue another frame while it is busy.
-                while (buffered()) {
-                    synchronized (this) { if (closed) return; }
-                    Thread.sleep(2);
+                if (buffered()) {
+                    checkLater();
+                    return;
                 }
-                synchronized (this) {
-                    if (closed) return;
-                    queue.removeFirst();
-                    bytes -= next.size;
-                    BYTES.addAndGet(-next.size);
-                    if (!queue.isEmpty()) continue;
-                    ACTIVE.remove(this);
-                    watchdog.cancel(false);
-                    if (!closing) return;
-                }
-                terminate(true);
-                return;
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            close();
+            } while (flushed());
         } catch (RuntimeException | IOException failure) {
             close();
         }
@@ -154,6 +182,7 @@ public abstract class Outbound implements Session {
             if (closed) return;
             closed = true;
             if (watchdog != null) watchdog.cancel(false);
+            if (flushCheck != null) flushCheck.cancel(false);
             BYTES.addAndGet(-bytes);
             bytes = 0;
             DISCARDED.add(queue.size());

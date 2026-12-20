@@ -13,9 +13,9 @@ public final class WebSocketSession extends Outbound {
     private final ChannelContext context;
     private final ScheduledFuture<?> expiry;
 
-    WebSocketSession(WebSocket socket) {
+    WebSocketSession(WebSocket socket, String source) {
         this.socket = socket;
-        this.context = new ChannelContext(this, socket.getRemoteSocketAddress().getAddress().getHostAddress());
+        this.context = new ChannelContext(this, source);
         expiry = deadline(() -> {
             if (context.expireAnonymous()) close();
         }, Math.max(500, ProjectConfig.getInt("chat.server.authMillis", 60000)));
@@ -27,6 +27,7 @@ public final class WebSocketSession extends Outbound {
         String text = JsonCodec.toJson(frame);
         return new Packet(text.getBytes(StandardCharsets.UTF_8).length + 14, () -> socket.send(text));
     }
+    @Override protected boolean asynchronous() { return true; }
     @Override protected boolean buffered() { return socket.hasBufferedData(); }
     @Override protected void disconnect(boolean graceful) {
         expiry.cancel(false);

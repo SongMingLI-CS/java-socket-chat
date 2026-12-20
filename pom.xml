@@ -6,7 +6,7 @@
 
     <groupId>com.chat</groupId>
     <artifactId>java-socket-chat</artifactId>
-    <version>1.4.0</version>
+    <version>1.5.0</version>
     <packaging>jar</packaging>
 
     <name>java-socket-chat</name>
@@ -15,6 +15,8 @@
     <properties>
         <!-- 使用 release 11，保证生成的字节码兼容 Java 11 及以上运行时 -->
         <maven.compiler.release>11</maven.compiler.release>
+        <!-- Normalize archive entry times across local rebuilds of the same release. -->
+        <project.build.outputTimestamp>2026-12-20T00:00:00Z</project.build.outputTimestamp>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
 

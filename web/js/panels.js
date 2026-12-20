@@ -8,6 +8,8 @@ export function installPanels(ctx) {
   function hideDrawer() {
     if (drawer.hidden) return;
     const pin = ctx.nearBottom();
+    // The same live region is used inside an open drawer, then restored.
+    if (drawer.contains($('toast'))) document.body.append($('toast'));
     drawer.hidden = true;
     drawer.replaceChildren();
     if (pin) ctx.bottom();
@@ -34,7 +36,7 @@ export function installPanels(ctx) {
     const top = el('div','modalTop');
     top.append(el('h2','',title),iconButton('收起',close,'close'));
     const body = el('div','modalBody scroll');
-    drawer.replaceChildren(top,body);
+    drawer.replaceChildren(top,body,$('toast'));
     const pin = ctx.nearBottom();
     drawer.hidden = false;
     if (pin) ctx.bottom();
@@ -115,7 +117,8 @@ export function installPanels(ctx) {
     const heading = el('div','preview');
     heading.append(avatar(details,'large'),el('h2','cardName',name),el('span','','账号  '+id));
     if (details.signature) heading.append(el('p','cardSignature',details.signature));
-    body.append(heading,button('发消息',()=>openRoom(id),'chat','primary full'));
+    body.append(heading);
+    if (contact || !state().friendsOnly) body.append(button('发消息',()=>openRoom(id),'chat','primary full'));
     if (!contact) body.append(button('添加好友',()=>apply({qqId:id,nickname:name,avatarUrl:details.avatarUrl}),'add','light full'));
   }
   function profile() {
@@ -153,17 +156,28 @@ export function installPanels(ctx) {
   function pending() {
     const s = state(), body = modal('核实发送结果');
     if (s.unverified.size) {
+      if (s.restrictedReceipts.size) body.append(el('p','explain',
+        '其中 '+s.restrictedReceipts.size+' 条因群权限变化无法查询。请勿重复发送，确认后可手动清除提醒。'));
       body.append(el('p','explain','有 '+s.unverified.size+' 条消息尚未核实。页面只保留发送编号，核实过程不会重发正文。'),
         task('再次核实',async()=>{
           await ctx.checkReceipts();
           if (!body.isConnected) return;
-          if (!s.unverified.size && !s.creation) return close();
+          if (!s.unverified.size && !s.creation && !s.change) return close();
           pending();
           if (s.unverified.size) dialog.append(el('p','dialogError','仍有记录未能确认，请稍后再试或核对聊天记录。'));
         },'light full'),
         button('我已核对聊天记录',()=>confirm('清除待核实提醒','仅清除本页的发送编号，已保存的聊天记录不受影响。','清除提醒',()=>{
           s.unverified.clear();
+          s.restrictedReceipts.clear();
           ctx.saveReceiptKeys();
+          close();
+        }),null,'action'));
+    }
+    if (s.change && !s.change.sending) {
+      body.append(el('p','explain','有一次群成员操作尚未确认。可以查询原编号，不会重复邀请或移除。'),
+        task('核实成员操作',ctx.verifyChange,'primary full'),
+        button('我已核对群成员',()=>confirm('清除成员操作提醒','请确认已核对群聊和成员名单。','清除提醒',()=>{
+          ctx.rememberChange(null);
           close();
         }),null,'action'));
     }
@@ -354,7 +368,7 @@ export function installPanels(ctx) {
       if (state() !== owner || owner.creation !== operation) return;
       ctx.rememberGroup({key:tag});
       const expected = [...proposal.members,state().me.qqId].sort();
-      if (JSON.stringify(data.members.sort())!==JSON.stringify(expected)) throw Error('成员名单不一致，请刷新群列表核对');
+      if (!data.replayed && JSON.stringify(data.members.sort())!==JSON.stringify(expected)) throw Error('成员名单不一致，请刷新群列表核对');
       ctx.rememberGroup(null);
       if (!body.isConnected) { all(); toast('群聊已创建，可在联系人中查看'); return; }
       state().membership++;
@@ -396,26 +410,153 @@ export function installPanels(ctx) {
     body.append(button('聊天记录',history,'history','action'));
     if (!r.group && person) body.append(button('删除好友',()=>confirm('删除好友','将从双方的联系人中移除，聊天记录会保留。','确认删除',async()=>{
       await api('FRIEND_REMOVE_REQ',{qqId:r.id});
+      if (state()!==s) return;
+      s.friends = s.friends.filter(v=>v.qqId!==r.id);
+      ctx.updateComposer();
       all();
       close();
       toast('已删除好友');
     }),null,'action dangerText'));
     if (!r.group && !person) body.append(button('添加好友',()=>apply({qqId:r.id,nickname:data.peerName}),'add','action'));
   }
+  function requestChange(r, roster, action, target) {
+    const account = state(), me = account.me.qqId;
+    const team = account.groups.find(v=>String(v.groupId)===r.id);
+    if (!team || r.aborted || account.room!==r) return;
+    if (account.change) return account.change.sending ? toast('正在确认成员变更') : pending();
+    const adding = action==='invite', leaving = action==='leave';
+    const title = adding ? '邀请好友进群' : leaving ? '退出群聊' : '移出群聊';
+    const body = modal(title);
+    const who = target.nickname || target.qqId;
+    const text = adding ? '邀请 '+who+' 加入「'+team.name+'」？对方只能查看本次加入后的消息。' :
+      leaving ? '退出「'+team.name+'」后将无法查看聊天记录。再次加入时，只能查看新消息。' :
+        '将 '+who+' 移出「'+team.name+'」？对方将无法继续访问这个群的聊天记录。';
+    body.append(summaryRow(target,target.qqId),el('p','explain',text));
+    const actions = el('div','changeActions');
+    actions.append(button('取消',members,null,'plain'),task(adding?'确认邀请':leaving?'确认退群':'确认移出',async()=>{
+      if (state()!==account || r.aborted || account.room!==r || account.change) return;
+      const key = unique();
+      ctx.rememberChange({key,sending:true});
+      let result;
+      try {
+        result = await api('GROUP_CHANGE_REQ',{groupId:r.id,revision:roster.revision,action,qqId:target.qqId},key);
+        if (result.groupId!==r.id || !result.revision) throw Error('成员操作需要核实');
+      } catch (error) {
+        if (state()!==account) return;
+        const uncertain = !error.code || ['UNKNOWN','SERVICE_UNAVAILABLE','INTERNAL_ERROR'].includes(error.code);
+        ctx.rememberChange(uncertain ? {key} : null);
+        all();
+        if (!body.isConnected) return;
+        if (uncertain) return pending();
+        if (error.code==='FORBIDDEN') return ctx.roomError(r,error);
+        if (error.code==='CONFLICT' || error.code==='FRIEND_REQUIRED') {
+          await members();
+          toast(error.message);
+          return;
+        }
+        throw error;
+      }
+      if (state()!==account) return;
+      ctx.rememberChange(null);
+      const current = body.isConnected && state().room===r && !r.aborted;
+      if (current) close();
+      ctx.memberChanged(r.id,leaving);
+      if (current && !leaving) await members();
+      toast(adding ? '已邀请 '+who+' 加入群聊' : leaving ? '已退出群聊' : '已将 '+who+' 移出群聊');
+    },adding?'primary':'primary danger'));
+    body.append(actions);
+  }
+
+  function invite(r,roster) {
+    const body = modal('邀请好友');
+    const filter = el('input');
+    filter.type = 'search';
+    filter.placeholder = '搜索好友昵称或账号';
+    filter.setAttribute('aria-label',filter.placeholder);
+    const list = el('div','inviteList scroll');
+    const present = new Set(roster.members.map(v=>v.qqId));
+    const candidates = state().friends.filter(v=>!present.has(v.qqId));
+    function render() {
+      const key = filter.value.trim().toLowerCase();
+      list.replaceChildren();
+      for (const user of candidates) {
+        if (![user.qqId,user.nickname].some(v=>String(v).toLowerCase().includes(key))) continue;
+        const row = summaryRow(user,user.qqId);
+        row.append(button('邀请',()=>requestChange(r,roster,'invite',user),null,'light'));
+        list.append(row);
+      }
+      if (!list.children.length) list.append(el('p','blank',key?'没有匹配的好友':'当前没有可邀请的好友'));
+    }
+    filter.oninput = render;
+    body.append(el('p','explain','新成员只能看到本次入群后的消息。'),filter,list);
+    render();
+    if (matchMedia('(min-width:761px)').matches) filter.focus();
+  }
+
   async function members() {
     const r = state().room;
+    if (!r?.group || r.aborted) return;
     const body = aside('群成员');
-    const g = state().groups.find(v=>String(v.groupId)===r.id);
+    body.classList.add('roster');
+    const loading = el('p','explain','正在同步成员…');
+    body.append(loading);
     try {
       const data = await api('GROUP_MEMBERS_REQ',{groupId:r.id});
-      if (!body.isConnected || state().room!==r) return;
+      if (!body.isConnected || state().room!==r || r.aborted) return;
+      if (data.membershipId!==r.membershipId) return ctx.memberChanged(r.id,true);
+      const s = state(), me = s.me.qqId, owner = me===data.ownerId;
       r.members = new Map(data.members.map(v=>[v.qqId,v]));
+      const heading = el('div','rosterHead');
+      heading.append(el('span','',data.members.length+' 位成员 · '+data.members.filter(v=>v.online).length+' 人在线'));
+      if (owner) {
+        const full = data.members.length>=data.capacity;
+        const add = button(full?'群已满':'邀请好友',()=>invite(r,data),full?null:'plus','light');
+        add.disabled = full;
+        heading.append(add);
+      }
+      body.replaceChildren(heading);
+      const team = s.groups.find(v=>String(v.groupId)===r.id);
+      if (team) team.memberCount = data.members.length;
+      if (r.membershipId!=='0') body.append(el('p','rosterHint','你可以查看本次入群后的消息'));
+      const filter = el('input');
+      if (data.members.length>6) {
+        filter.type = 'search';
+        filter.placeholder = '搜索群成员';
+        filter.setAttribute('aria-label',filter.placeholder);
+        body.append(filter);
+      }
+      const list = el('div','rosterList');
+      body.append(list);
+      const rows = [];
       for (const v of data.members) {
         const row = summaryRow(v,v.qqId+' · '+(v.online?'在线':'离线'));
-        if (v.qqId===g?.ownerId) row.append(el('small','', '群主'));
-        if (v.qqId!==state().me.qqId) row.append(iconButton('给'+v.nickname+'发消息',()=>openRoom(v.qqId),'chat'));
-        body.append(row);
+        row.dataset.person = v.qqId;
+        const profile = button('',()=>card(v,v.qqId),null,'rosterIdentity');
+        profile.append(...row.childNodes);
+        row.append(profile);
+        if (v.qqId===data.ownerId) row.append(el('small','roleBadge','群主'));
+        else if (v.qqId===me) row.append(el('small','','我'));
+        if (v.qqId!==me) {
+          const allow = !s.friendsOnly || s.friends.some(u=>u.qqId===v.qqId);
+          row.append(allow ? iconButton('给'+v.nickname+'发消息',()=>openRoom(v.qqId),'chat') :
+            iconButton('添加'+v.nickname+'为好友',()=>apply(v),'add'));
+          if (owner) {
+            const remove = button('移出',()=>requestChange(r,data,'remove',v),null,'removePerson');
+            remove.setAttribute('aria-label','将'+v.nickname+'移出群聊');
+            row.append(remove);
+          }
+        }
+        rows.push([row,(v.nickname+' '+v.qqId).toLowerCase()]);
+        list.append(row);
       }
+      const none = el('p','blank','没有匹配的成员');
+      none.hidden = true;
+      list.append(none);
+      filter.oninput = () => {
+        for (const [row,label] of rows) row.hidden = !label.includes(filter.value.trim().toLowerCase());
+        none.hidden = rows.some(([row])=>!row.hidden);
+      };
+      if (!owner) body.append(button('退出群聊',()=>requestChange(r,data,'leave',s.me),'logout','action dangerText leave'));
     } catch (e) {
       if (!r.aborted && state().rooms.get(r.key) === r) ctx.roomError(r,e);
     }
@@ -499,5 +640,14 @@ export function installPanels(ctx) {
   window.addEventListener('resize',closeFloat);
   document.addEventListener('keydown',e=>{ if (e.key==='Escape') close(); });
   dialog.addEventListener('click',e=>{ if (e.target===dialog) close(); });
-  return {close,closeFloat,menu,search,requests,hidden,quote,messageMenu,card};
+  function jumpLatest(r, go) {
+    confirm('回到最新消息','中间还有未展示的聊天记录。跳到最新后，本会话之前的消息将标为已读。','跳到最新并标为已读',async()=>{
+      if (r !== state().room || r.aborted) return;
+      close();
+      await go();
+    });
+  }
+  return {close,closeFloat,jumpLatest,menu,search,requests,hidden,quote,messageMenu,card,apply,
+    reloadMembers() { if (drawer.querySelector('.roster')) members(); }};
+
 }

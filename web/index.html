@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="theme-color" content="#edf5ff">
   <title>轻语 · 聊天</title>
   <link rel="icon" type="image/svg+xml" href="assets/mark.svg">
@@ -72,9 +72,14 @@
           <div id="log" class="scroll" role="log" aria-label="聊天记录" tabindex="0">
             <button id="earlier" hidden>查看更多消息</button>
             <div id="messages"></div>
+            <button id="later" hidden>继续查看后面的消息 ↓</button>
           </div>
           <button id="unseen" class="pill" hidden>定位到未读消息 ↑</button>
           <button id="jump" class="pill" hidden></button>
+        </div>
+        <div id="friendGate" hidden>
+          <span role="status" id="gateText"></span>
+          <button type="button" class="light" id="gateAction">添加好友</button>
         </div>
         <div id="composer">
           <div id="divider" role="separator" aria-label="调整输入区高度" aria-orientation="horizontal" tabindex="0"></div>
@@ -89,7 +94,7 @@
           <textarea rows="2" id="editor" placeholder="发消息…" aria-label="消息内容"></textarea>
           <footer><small id="counter"></small><span id="shortcut">Enter 发送，Shift + Enter 换行</span><button id="send" class="primary">发送</button></footer>
         </div>
-        <aside id="drawer" hidden></aside>
+        <aside id="drawer" aria-label="会话侧栏" hidden></aside>
       </section>
     </section>
   </main>

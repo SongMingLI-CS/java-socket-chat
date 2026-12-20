@@ -76,6 +76,10 @@ def main():
                 )
                 with s:
                     open_pair(page, s, secret, i == 0)
+                    if i == 0:
+                        sql(
+                            "INSERT INTO friends(user_id,friend_id) VALUES ('sender','reader'),('reader','sender')"
+                        )
                     sql("INSERT IGNORE INTO conversation_guard VALUES ('send:sender')")
                     with ThreadPoolExecutor(max_workers=1) as worker:
                         job = worker.submit(

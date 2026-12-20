@@ -51,7 +51,6 @@ public final class ChatGroupDao {
                 throw new ValidationException(ErrorCode.VALIDATION_FAILED, "有成员不可用，请更新名单后再试");
             }
             String list = String.join(",", invited);
-            invited.add(owner);
             if (key != null) {
                 try (PreparedStatement p = prepare(c, "SELECT * FROM group_creation WHERE owner_id=? AND request_key=?",
                         owner, key); ResultSet r = p.executeQuery()) {
@@ -60,10 +59,12 @@ public final class ChatGroupDao {
                             throw new ValidationException(ErrorCode.CONFLICT, "建群编号已被使用");
                         long id = r.getLong("group_id");
                         MessageDao.requireMember(c, owner, Long.toString(id));
-                        return new Creation(id, false, invited);
+                        return new Creation(id, false, MembershipDao.ids(c, id));
                     }
                 }
             }
+            FriendDao.requireMutual(c, owner, invited);
+            invited.add(owner);
             update(c, "INSERT INTO chat_groups(name,owner_id) VALUES(?,?)", name, owner);
             long id = Long.parseLong(scalar(c, "SELECT LAST_INSERT_ID()"));
             try (PreparedStatement p = prepare(c, "INSERT INTO group_members(group_id,qq_id) VALUES(?,?)")) {
@@ -93,23 +94,7 @@ public final class ChatGroupDao {
     }
 
     public List<User> members(String me, String id) {
-        String group = MessageDao.peer(id, true);
-        return Store.transaction(c -> {
-            MessageDao.requireMember(c, me, group);
-            List<User> items = new ArrayList<>();
-            try (PreparedStatement p = prepare(c, "SELECT u.qq_id,u.nickname,u.avatar_url FROM group_members gm "
-                    + "JOIN users u ON u.qq_id=gm.qq_id WHERE gm.group_id=? ORDER BY gm.joined_at,gm.qq_id",
-                    Long.parseLong(group)); ResultSet r = p.executeQuery()) {
-                while (r.next()) {
-                    User user = new User();
-                    user.setQqId(r.getString(1));
-                    user.setNickname(r.getString(2));
-                    user.setAvatarUrl(r.getString(3));
-                    items.add(user);
-                }
-            }
-            return items;
-        });
+        return new MembershipDao().roster(me, id).members;
     }
 
     public boolean isMember(long groupId, String qqId) {
@@ -156,7 +141,7 @@ public final class ChatGroupDao {
      * @return 群列表（含成员数与群主），按群号升序
      */
     public List<ChatGroup> findGroupsOf(String userId) {
-        String sql = "SELECT g.group_id, g.name, g.owner_id, g.created_at, "
+        String sql = "SELECT g.group_id, g.name, g.owner_id, g.created_at, m.membership_id, m.visible_after_msg_id, "
                 + "       (SELECT COUNT(*) FROM group_members c WHERE c.group_id = g.group_id) AS member_count "
                 + "FROM chat_groups g "
                 + "JOIN group_members m ON m.group_id = g.group_id "
@@ -176,6 +161,8 @@ public final class ChatGroupDao {
                         group.setCreatedAt(created.toLocalDateTime());
                     }
                     group.setMemberCount(rs.getInt("member_count"));
+                    group.setMembershipId(rs.getLong("membership_id"));
+                    group.setVisibleAfterMsgId(rs.getLong("visible_after_msg_id"));
                     groups.add(group);
                 }
             }

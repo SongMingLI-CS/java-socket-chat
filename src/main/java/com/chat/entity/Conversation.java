@@ -50,6 +50,10 @@ public class Conversation {
     private boolean muted;
     private long firstUnreadId;
     private String lastAuthor;
+    private long membershipId;
+
+    public long getMembershipId() { return membershipId; }
+    public void setMembershipId(long value) { membershipId = value; }
 
     public boolean isHidden() { return hidden; }
     public void setHidden(boolean value) { hidden = value; }

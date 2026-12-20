@@ -51,7 +51,7 @@ public final class SchemaMigrator {
     private SchemaMigrator() {
     }
 
-    private static final List<Integer> VERSIONS = Arrays.asList(1, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14);
+    private static final List<Integer> VERSIONS = Arrays.asList(1, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18);
 
     public static int bootstrapAndMigrate() throws SQLException {
         return migrate(false);
@@ -155,11 +155,46 @@ public final class SchemaMigrator {
             if (Store.scalar(c, "SELECT 1 FROM group_creation gc LEFT JOIN chat_groups g ON g.group_id=gc.group_id "
                     + "WHERE g.group_id IS NULL OR gc.owner_id<>g.owner_id LIMIT 1") != null)
                 throw new CheckFailure("invalid group creation receipt");
+            checkMemberships(c);
         } finally {
             c.rollback();
             c.setAutoCommit(true);
             c.setReadOnly(false);
         }
+    }
+
+    // Explicit offline audit. A missing receipt must not silently widen a membership window.
+    private static void checkMemberships(Connection c) throws SQLException {
+        if (Store.scalar(c, "SELECT 1 FROM group_members m LEFT JOIN group_changes x ON x.change_id=m.membership_id "
+                + "WHERE m.visible_after_msg_id<0 OR m.membership_id<0 "
+                + "OR (m.membership_id=0 AND m.visible_after_msg_id<>0) "
+                + "OR (m.membership_id<>0 AND (x.change_id IS NULL OR x.action<>'invite' OR x.target_id<>m.qq_id "
+                + "OR x.group_id<>m.group_id OR x.boundary_id<>m.visible_after_msg_id)) LIMIT 1") != null)
+            throw new CheckFailure("inconsistent membership window");
+        // One ordered traversal per group. Gaps in AUTO_INCREMENT are legal after a rollback.
+        if (Store.scalar(c, "WITH ordered AS (SELECT x.*,LAG(change_id,1,0) OVER w AS previous_id,"
+                + "LAG(boundary_id,1,0) OVER w AS previous_boundary FROM group_changes x "
+                + "WINDOW w AS (PARTITION BY group_id ORDER BY change_id)) "
+                + "SELECT 1 FROM ordered x LEFT JOIN chat_groups g USING(group_id) "
+                + "LEFT JOIN messages h ON h.msg_id=x.boundary_id LEFT JOIN messages_archive a ON a.msg_id=x.boundary_id "
+                + "WHERE g.group_id IS NULL OR x.target_id=g.owner_id OR x.action NOT IN ('invite','remove','leave') "
+                + "OR x.actor_id<>IF(x.action='leave',x.target_id,g.owner_id) OR x.boundary_id<0 "
+                + "OR x.prior_revision<>x.previous_id OR x.boundary_id<x.previous_boundary "
+                + "OR (x.boundary_id<>0 AND (COALESCE(h.msg_type,a.msg_type,'')<>'GROUP_CHAT' OR "
+                + "COALESCE(h.to_id,a.to_id,'')<>CAST(x.group_id AS CHAR CHARACTER SET utf8mb4) "
+                + "COLLATE utf8mb4_unicode_ci)) LIMIT 1") != null)
+            throw new CheckFailure("invalid membership receipt");
+        if (Store.scalar(c, "WITH cycles AS (SELECT x.*,LEAD(action) OVER "
+                + "(PARTITION BY group_id,target_id ORDER BY change_id) AS next_action FROM group_changes x) "
+                + "SELECT 1 FROM cycles x LEFT JOIN group_members m "
+                + "ON m.group_id=x.group_id AND m.qq_id=x.target_id WHERE "
+                + "((x.action='invite')=(x.next_action='invite')) OR (x.next_action IS NULL AND "
+                + "((x.action='invite' AND (m.membership_id IS NULL OR m.membership_id<>x.change_id)) OR "
+                + "(x.action<>'invite' AND m.qq_id IS NOT NULL))) LIMIT 1") != null)
+            throw new CheckFailure("membership does not match latest change");
+        if (Store.scalar(c, "SELECT 1 FROM group_read r JOIN group_members m USING(group_id,qq_id) "
+                + "WHERE r.last_msg_id<>0 AND r.last_msg_id<=m.visible_after_msg_id LIMIT 1") != null)
+            throw new CheckFailure("read position predates membership");
     }
 
     private static void checkSequence(Connection c) throws SQLException {
@@ -275,6 +310,44 @@ public final class SchemaMigrator {
         }
         if (version >= 13) checkNewIndexes(c);
         if (version >= 14) require(types, "friend_requests.note", "varchar120");
+        if (version >= 15) {
+            for (String column : List.of("change_id","group_id","prior_revision","boundary_id"))
+                require(types, "group_changes." + column, "bigint");
+            require(types, "group_changes.actor_id", "varchar20");
+            require(types, "group_changes.target_id", "varchar20");
+            require(types, "group_changes.action", "varchar12");
+            require(types, "group_changes.request_key", "varbinary256");
+            require(types, "group_changes.changed_at", "datetime");
+            requireIndex(c, "group_changes", "PRIMARY", "change_id");
+            requireUnique(c, "group_changes", "uk_change_request", "actor_id,request_key");
+            requireIndex(c, "group_changes", "idx_change_revision", "group_id,change_id");
+            requireIndex(c, "group_changes", "idx_change_target", "group_id,target_id,change_id");
+            if (!"9".equals(Store.scalar(c, "SELECT COUNT(*) FROM information_schema.columns "
+                    + "WHERE table_schema=DATABASE() AND table_name='group_changes' AND is_nullable='NO' "
+                    + "AND (column_name<>'change_id' OR extra='auto_increment')")))
+                throw new CheckFailure("invalid membership receipt columns");
+        }
+        if (version >= 16) {
+            requireIndex(c, "messages_archive", "idx_arch_receiver", "to_id,msg_id");
+            require(types, "group_members.visible_after_msg_id", "bigint");
+            require(types, "group_members.membership_id", "bigint");
+            if (!"2".equals(Store.scalar(c, "SELECT COUNT(*) FROM information_schema.columns "
+                    + "WHERE table_schema=DATABASE() AND table_name='group_members' AND is_nullable='NO' "
+                    + "AND column_name IN ('visible_after_msg_id','membership_id') AND column_default='0'")))
+                throw new CheckFailure("invalid membership defaults");
+        }
+        if (version >= 17) checkInboxIndexes(c, "messages");
+        if (version >= 18) checkInboxIndexes(c, "messages_archive");
+    }
+
+    private static void checkInboxIndexes(Connection c, String table) throws SQLException {
+        requireIndex(c, table, "idx_inbox", "msg_type,to_id,is_read,from_id,msg_id");
+        requireIndex(c, table, "idx_outbox", "msg_type,from_id,to_id,msg_id");
+        // These are query hints, not uniqueness constraints. Invisible indexes cannot be forced.
+        if (!"9".equals(Store.scalar(c, "SELECT COUNT(*) FROM information_schema.statistics "
+                + "WHERE table_schema=DATABASE() AND table_name=? AND index_name IN ('idx_inbox','idx_outbox') "
+                + "AND non_unique=1 AND is_visible='YES' AND index_type='BTREE' AND collation='A'", table)))
+            throw new CheckFailure("unusable inbox index: " + table);
     }
 
     private static void require(Map<String,String> types, String key, String expected) throws SQLException {
@@ -312,6 +385,17 @@ public final class SchemaMigrator {
                 + "ON a.msg_id=m.msg_id LIMIT 1") != null) throw new CheckFailure("reconcile archive before upgrade");
         if (version == 13 && index(c, "messages", "uk_client_msg") == null) {
             checkNewIndexes(c);
+            return true;
+        }
+        if (version == 17 || version == 18) {
+            String table = version == 17 ? "messages" : "messages_archive";
+            if (index(c, table, "idx_inbox") == null && index(c, table, "idx_outbox") == null) return false;
+            checkInboxIndexes(c, table);
+            return true;
+        }
+        if (version == 16 && Store.scalar(c, "SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() "
+                + "AND table_name='group_members' AND column_name IN ('visible_after_msg_id','membership_id')") != null) {
+            checkShape(c, 16);
             return true;
         }
         if (version == 14 && Store.scalar(c, "SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() "

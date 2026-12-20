@@ -42,8 +42,6 @@ public final class MaintenanceService {
     /** 令牌清理间隔（分钟）。 */
     private static final long TOKEN_SWEEP_MINUTES = 30L;
 
-    /** 归档任务间隔（分钟）。 */
-    private static final long ARCHIVE_INTERVAL_MINUTES = 60L;
 
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(
             1, new MaintenanceThreadFactory());
@@ -66,10 +64,10 @@ public final class MaintenanceService {
         scheduler.scheduleWithFixedDelay(this::sweepTokens,
                 TOKEN_SWEEP_MINUTES, TOKEN_SWEEP_MINUTES, TimeUnit.MINUTES);
         if (ProjectConfig.getBoolean("chat.maintenance.archiveEnabled", false)) {
-            scheduler.scheduleWithFixedDelay(this::archiveMessages,
-                    ARCHIVE_INTERVAL_MINUTES, ARCHIVE_INTERVAL_MINUTES, TimeUnit.MINUTES);
+            int seconds = ProjectConfig.getInt("chat.maintenance.archiveIntervalSeconds", 3600);
+            scheduler.scheduleWithFixedDelay(this::archiveMessages, seconds, seconds, TimeUnit.SECONDS);
             LOGGER.info("后台维护已启动：令牌清理每 " + TOKEN_SWEEP_MINUTES
-                    + " 分钟，聊天记录归档每 " + ARCHIVE_INTERVAL_MINUTES + " 分钟");
+                    + " 分钟，聊天记录归档每 " + seconds + " 秒");
         } else {
             LOGGER.info("后台维护已启动：在线状态核对与令牌清理（归档已按配置关闭）");
         }
@@ -111,12 +109,12 @@ public final class MaintenanceService {
         int batch = Math.max(1, ProjectConfig.getInt("chat.maintenance.archiveBatchLimit", 500));
         LocalDateTime threshold = LocalDateTime.now().minusDays(keepDays);
         try {
+            long start = System.nanoTime();
             int archived = messageDao.archiveReadMessages(threshold, batch);
-            if (archived > 0) {
-                LOGGER.info("已归档 " + archived + " 条超过 " + keepDays + " 天的已读消息");
-            }
+            LOGGER.info("ARCHIVE moved=" + archived + " keepDays=" + keepDays
+                    + " millis=" + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
         } catch (RuntimeException e) {
-            LOGGER.warning("聊天记录归档任务异常");
+            LOGGER.warning("ARCHIVE failed=1");
         }
     }
 

@@ -18,7 +18,8 @@ public final class GroupMembersHandler implements MessageProcessor {
         String me = c.getCurrentUserId();
         JsonObject req = Json.parseObject(frame.getContentAsString());
         String group = Json.readString(req, "groupId", null);
-        List<User> users = new ChatGroupDao().members(me, group);
+        MembershipDao.Roster roster = new MembershipDao().roster(me, group);
+        List<User> users = roster.members;
         JsonArray people = new JsonArray();
         for (User u : users) {
             JsonObject person = new JsonObject();
@@ -30,6 +31,10 @@ public final class GroupMembersHandler implements MessageProcessor {
         }
         JsonObject response = new JsonObject();
         response.addProperty("groupId", group);
+        response.addProperty("revision", Long.toString(roster.revision));
+        response.addProperty("membershipId", Long.toString(roster.membershipId));
+        response.addProperty("ownerId", roster.owner);
+        response.addProperty("capacity", ChatGroupDao.MAX_INVITES + 1);
         response.add("members", people);
         Reply.success(c, MessageType.GROUP_MEMBERS_RESP, me, response);
     }

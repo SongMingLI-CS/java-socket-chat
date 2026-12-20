@@ -229,6 +229,19 @@ public final class ProjectConfig {
     public static void validateServer() {
         getBoolean("chat.db.verifyOnly", false);
         getBoolean("chat.maintenance.archiveEnabled", false);
+        if (!friendsOnly() && allowedOrigins().stream().anyMatch(origin -> origin.startsWith("https://")))
+            throw new IllegalArgumentException("legacy policy requires a local-only origin");
+        if (trustedProxy()) {
+            if (allowedOrigins().stream().anyMatch(v -> !v.startsWith("https://"))
+                    || getBoolean("chat.server.socket.enabled", true)
+                    || !get("chat.security.proxySecret", "").matches("[A-Za-z0-9_-]{43,128}"))
+                throw new IllegalArgumentException("trusted proxy requires HTTPS-only origins, disabled TCP and a private credential");
+        } else if (get("chat.security.proxySecret") != null) {
+            throw new IllegalArgumentException("proxy credential without enabled proxy");
+        }
+        int archiveInterval = Integer.parseInt(get("chat.maintenance.archiveIntervalSeconds", "3600"));
+        if (archiveInterval < 5 || archiveInterval > 86400)
+            throw new IllegalArgumentException("invalid archive interval");
         getBoolean("chat.server.stopOnEof", false);
         java.util.Set<Integer> used = new java.util.HashSet<>();
         requirePort("chat.server.ws.port", 18089, used);
@@ -253,6 +266,15 @@ public final class ProjectConfig {
     private static void requirePort(String setting, int fallback, java.util.Set<Integer> used) {
         int port = Integer.parseInt(get(setting, Integer.toString(fallback)));
         if (port < 1 || port > 65535 || !used.add(port)) throw new IllegalArgumentException("invalid or duplicate port");
+    }
+
+    public static boolean trustedProxy() {
+        return getBoolean("chat.security.trustedProxy", false);
+    }
+
+    /** Strict by default. An old, isolated local demonstration can explicitly opt out. */
+    public static boolean friendsOnly() {
+        return getBoolean("chat.security.friendsOnly", true);
     }
 
     /** @return JDBC 连接串 */

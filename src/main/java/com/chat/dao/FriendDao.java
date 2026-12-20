@@ -15,6 +15,23 @@ public final class FriendDao {
         return id;
     }
 
+    /** A current locking read keeps both edges in place until the message or invitation commits. */
+    static void requireMutual(Connection c, String me, Collection<String> targets) throws SQLException {
+        if (!com.chat.config.ProjectConfig.friendsOnly() || targets.isEmpty()) return;
+        List<String> args = new ArrayList<>();
+        args.add(me);
+        args.addAll(targets);
+        String sql = "SELECT f.friend_id FROM friends f JOIN friends b ON b.user_id=f.friend_id "
+                + "AND b.friend_id=f.user_id WHERE f.user_id=? AND f.friend_id IN ("
+                + String.join(",", Collections.nCopies(targets.size(), "?")) + ") ORDER BY f.friend_id FOR SHARE";
+        int count = 0;
+        try (PreparedStatement p = prepare(c, sql, args.toArray()); ResultSet r = p.executeQuery()) {
+            while (r.next()) count++;
+        }
+        if (count != targets.size()) throw new ValidationException(ErrorCode.FRIEND_REQUIRED,
+                "请先互加好友，再发送私信或邀请入群");
+    }
+
     public boolean isFriend(String me, String peer) {
         return read(c -> scalar(c, "SELECT 1 FROM friends WHERE user_id=? AND friend_id=?", me, peer) != null);
     }
@@ -107,6 +124,7 @@ public final class FriendDao {
         List<User> list = new ArrayList<>();
         String sql = "SELECT u.qq_id, u.nickname, u.avatar_url, u.signature, u.status "
                 + "FROM friends f JOIN users u ON f.friend_id = u.qq_id "
+                + "JOIN friends b ON b.user_id=f.friend_id AND b.friend_id=f.user_id "
                 + "WHERE f.user_id = ? ORDER BY u.nickname,u.qq_id";
         try (PreparedStatement ps = prepare(conn, sql, userId); ResultSet rs = ps.executeQuery()) {
             while (rs.next()) {

@@ -59,7 +59,7 @@ def show(s, b, errors):
     for nick in ("周予安", "陈一一", "陆沉", "许小满"):
         p.locator(".memberCheck").filter(has_text=nick).click()
     p.locator("#modal .members").evaluate("list=>list.scrollTop=0")
-    p.wait_for_timeout(350)
+    expect(p.locator("#toast")).to_be_hidden()
     capture(p, "new-group")
     button(p, "创建")
     expect(p.locator("#title strong")).to_have_text("周末骑行小队")

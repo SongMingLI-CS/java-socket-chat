@@ -16,6 +16,8 @@ public final class GroupChatHandler implements MessageProcessor {
     public void handle(ChatMessage frame, SessionManager sessions) {
         ChannelContext c = ChannelContext.current();
         String me = c.getCurrentUserId();
-        PrivateChatHandler.deliver(c, sessions, me, frame, true);
+        synchronized (GroupDelivery.lock(MessageDao.peer(frame.getReceiverId(), true))) {
+            PrivateChatHandler.deliver(c, sessions, me, frame, true);
+        }
     }
 }
