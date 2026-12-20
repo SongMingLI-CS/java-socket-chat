@@ -149,4 +149,13 @@ class ProtocolTest {
         // 合法 JSON 但 type 未知 → 解析成功但 type 为 null，由路由层拒绝
         assertNull(com.chat.websocket.JsonCodec.toChatMessage("{\"type\":\"NOPE\"}").getType());
     }
+
+    @org.junit.jupiter.api.Test
+    void malformedControlFieldsDoNotSilentlySelectADifferentConversation() {
+        com.google.gson.JsonObject req = Json.parseObject("{\"group\":\"false\",\"lastMsgId\":4.9,\"peerId\":[\"2\"]}");
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> Json.readBoolean(req,"group",false));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> Json.readLong(req,"lastMsgId",0L));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class, () -> Json.readString(req,"peerId",null));
+        org.junit.jupiter.api.Assertions.assertFalse(Json.readBoolean(req,"missing",false));
+    }
 }

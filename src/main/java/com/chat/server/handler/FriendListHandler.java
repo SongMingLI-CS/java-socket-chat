@@ -1,7 +1,6 @@
 package com.chat.server.handler;
 
 import com.chat.dao.FriendDao;
-import com.chat.dao.FriendRequestDao;
 import com.chat.entity.User;
 import com.chat.protocol.ChatMessage;
 import com.chat.protocol.MessageType;
@@ -23,8 +22,8 @@ import java.util.List;
  * 与未读消息数，并额外给出「待处理好友申请数」供前端渲染角标。</p>
  *
  * <p>数据来源为 {@code friends} 联表 {@code users}（{@link FriendDao#findFriendProfiles}），
- * 未读数来自 {@code messages} 聚合，待处理申请数来自 {@code friend_requests}——
- * 全部为数据库真实数据，页面刷新后不会变化。</p>
+ * 未读数来自冷热消息和群阅读进度聚合，待处理申请数来自 {@code friend_requests}——
+ * 三项统计来自同一可重复读快照，在线状态从当前会话取值。</p>
  *
  * @author java-socket-chat
  * @since 1.2.0
@@ -33,10 +32,6 @@ import java.util.List;
 public class FriendListHandler implements MessageProcessor {
 
     private final FriendDao friendDao = new FriendDao();
-
-    private final FriendRequestDao friendRequestDao = new FriendRequestDao();
-
-    private final com.chat.dao.MessageDao messageDao = new com.chat.dao.MessageDao();
 
     @Override
     public void handle(ChatMessage message, SessionManager sessionManager) {
@@ -50,7 +45,9 @@ public class FriendListHandler implements MessageProcessor {
             return;
         }
 
-        List<User> friends = friendDao.findFriendProfiles(me);
+        FriendDao.Snapshot snapshot = friendDao.snapshot(me);
+        List<User> friends = snapshot.profiles;
+        java.util.Map<String, Integer> unread = snapshot.unread;
         JsonArray array = new JsonArray();
         for (User friend : friends) {
             JsonObject item = new JsonObject();
@@ -59,14 +56,16 @@ public class FriendListHandler implements MessageProcessor {
             item.addProperty("signature", friend.getSignature());
             item.addProperty("avatarUrl", friend.getAvatarUrl());
             item.addProperty("online", sessionManager.isOnline(friend.getQqId()));
-            item.addProperty("unread", messageDao.countUnread(me, friend.getQqId()));
+            item.addProperty("unread", unread.getOrDefault(friend.getQqId(), 0));
             array.add(item);
         }
 
         JsonObject payload = new JsonObject();
         payload.add("friends", array);
-        payload.addProperty("pendingRequestCount", friendRequestDao.countPending(me));
-        payload.addProperty("unreadTotal", messageDao.countUnreadTotal(me));
+        payload.addProperty("pendingRequestCount", snapshot.pending);
+        payload.addProperty("unreadTotal", snapshot.unreadTotal);
+        payload.addProperty("friendsUnreadTotal", friends.stream()
+                .mapToLong(f -> unread.getOrDefault(f.getQqId(), 0)).sum());
         Reply.success(context, MessageType.FRIEND_LIST_RESP, me, payload);
     }
 }

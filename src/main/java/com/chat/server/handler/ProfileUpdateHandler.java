@@ -63,20 +63,13 @@ public class ProfileUpdateHandler implements MessageProcessor {
             return;
         }
 
-        String nickname = Json.readString(request, "nickname", null);
-        String signature = Json.readString(request, "signature", null);
+        String nickname = Json.readString(request, "nickname", request.has("nickname") ? "" : null);
+        String signature = Json.readString(request, "signature", request.has("signature") ? "" : null);
         String avatarUrl = Json.readString(request, "avatarUrl", null);
         try {
-            if (nickname != null) {
-                nickname = Validator.requireText(nickname, "昵称");
-                Validator.requireMaxLength(nickname, Validator.MAX_NICKNAME_LENGTH, "昵称");
-            }
-            if (signature != null) {
-                Validator.requireMaxLength(signature, Validator.MAX_SIGNATURE_LENGTH, "个性签名");
-            }
-            if (avatarUrl != null) {
-                Validator.requireMaxLength(avatarUrl, Validator.MAX_AVATAR_LENGTH, "头像地址");
-            }
+            nickname = Validator.singleLine(nickname, Validator.MAX_NICKNAME_LENGTH, "昵称", nickname != null);
+            signature = Validator.singleLine(signature, Validator.MAX_SIGNATURE_LENGTH, "个性签名", false);
+            avatarUrl = Validator.singleLine(avatarUrl, Validator.MAX_AVATAR_LENGTH, "头像地址", false);
         } catch (ValidationException e) {
             Reply.failure(context, MessageType.PROFILE_UPDATE_RESP, me, e.getErrorCode(), e.getMessage());
             return;
@@ -106,11 +99,11 @@ public class ProfileUpdateHandler implements MessageProcessor {
             payload.addProperty("avatarUrl", latest.getAvatarUrl());
         }
         Reply.success(context, MessageType.PROFILE_UPDATE_RESP, me, payload);
-        LOGGER.info("资料已更新: " + me);
+        LOGGER.fine("资料已更新");
 
         // 昵称变了，让在线好友刷新列表以保持一致
-        if (nickname != null) {
-            PresenceNotifier.notifyFriendsOnline(me, nickname);
+        if (latest != null && sessionManager.current(context)) {
+            PresenceNotifier.notifyProfileChanged(latest);
         }
     }
 }

@@ -46,6 +46,19 @@ public class Conversation {
 
     /** 对端是否在线（私聊有效）。 */
     private boolean peerOnline;
+    private boolean hidden;
+    private boolean muted;
+    private long firstUnreadId;
+    private String lastAuthor;
+
+    public boolean isHidden() { return hidden; }
+    public void setHidden(boolean value) { hidden = value; }
+    public boolean isMuted() { return muted; }
+    public void setMuted(boolean value) { muted = value; }
+    public long getFirstUnreadId() { return firstUnreadId; }
+    public void setFirstUnreadId(long value) { firstUnreadId = value; }
+    public String getLastAuthor() { return lastAuthor; }
+    public void setLastAuthor(String value) { lastAuthor = value; }
 
     public String getPeerId() {
         return peerId;

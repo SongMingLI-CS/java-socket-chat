@@ -46,6 +46,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * @author java-socket-chat
  * @since 1.3.0
  */
+@org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "CHAT_RUN_DATABASE_TESTS", matches = "true")
 class PersistenceIntegrationTest {
 
     /** 本次测试运行的唯一前缀，避免重复执行相互干扰。 */
@@ -57,6 +58,7 @@ class PersistenceIntegrationTest {
     @BeforeAll
     static void prepareSchema() throws SQLException {
         // 自动建库 + 应用全部迁移，同时验证迁移器在全新库上能跑通
+        com.chat.db.TestDatabase.requireDisposable();
         SchemaMigrator.bootstrapAndMigrate();
         assertTrue(SchemaMigrator.currentVersion() >= 10,
                 "迁移后版本应至少为 V10，实际: V" + SchemaMigrator.currentVersion());
@@ -66,6 +68,13 @@ class PersistenceIntegrationTest {
         UserDao userDao = new UserDao();
         userDao.save(newUser(userA, "用户A"));
         userDao.save(newUser(userB, "用户B"));
+        for (String suffix : List.of("h1", "h2", "r1", "r2", "c1", "c2", "c3", "ar1", "ar2", "s1", "s2")) {
+            User fixture = new User();
+            fixture.setQqId(RUN + suffix);
+            fixture.setNickname(suffix);
+            fixture.setPassword("disabled");
+            assertTrue(userDao.save(fixture));
+        }
     }
 
     private static User newUser(String qqId, String nickname) {
@@ -429,11 +438,6 @@ class PersistenceIntegrationTest {
     @Test
     @DisplayName("归档：已读且超期的消息搬入归档表并从主表删除")
     void archiveReadMessages() throws SQLException {
-        try (Connection conn = DBUtil.getConnection();
-             Statement stmt = conn.createStatement()) {
-            stmt.executeUpdate("DELETE FROM messages_archive WHERE from_id LIKE '" + RUN + "%'");
-        }
-
         MessageDao dao = new MessageDao();
         String sender = RUN + "ar1";
         String receiver = RUN + "ar2";
@@ -448,9 +452,11 @@ class PersistenceIntegrationTest {
         LocalDateTime threshold = LocalDateTime.now().plusMinutes(1);
         assertTrue(dao.archiveReadMessages(threshold, 100) >= 1, "应至少归档 1 条");
 
-        boolean stillInMain = dao.findHistory(sender, receiver, null, 10).stream()
+        boolean visible = dao.findHistory(sender, receiver, null, 10).stream()
                 .anyMatch(m -> msgId == m.getMsgId());
-        assertFalse(stillInMain, "归档后主表不应再保留该消息");
+        assertTrue(visible, "归档后业务历史仍可见");
+        assertEquals("0", com.chat.db.Store.read(c -> com.chat.db.Store.scalar(c,
+                "SELECT COUNT(*) FROM messages WHERE msg_id=?", msgId)));
 
         try (Connection conn = DBUtil.getConnection();
              Statement stmt = conn.createStatement();
@@ -461,4 +467,3 @@ class PersistenceIntegrationTest {
         }
     }
 }
-

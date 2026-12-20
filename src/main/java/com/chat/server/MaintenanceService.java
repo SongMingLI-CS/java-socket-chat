@@ -18,9 +18,9 @@ import java.util.logging.Logger;
  *
  * <p>数据库里的两类数据会随时间无限增长，若不清理最终会拖慢查询甚至撑满磁盘：</p>
  * <ol>
- *     <li><b>过期登录令牌</b>（{@code user_tokens}）：用户登出或长期不活跃后
+ *     <li><b>过期登录令牌</b>（{@code login_sessions}）：用户登出或长期不活跃后
  *         这些行就没有任何价值，需定期物理删除；</li>
- *     <li><b>陈年聊天记录</b>（{@code messages}）：已读且超过保留期的消息会被
+ *     <li><b>陈年聊天记录</b>（{@code messages}）：启用归档后，已读且超过保留期的私聊消息会被
  *         搬入 {@code messages_archive}（按 {@code msg_id} 分区），
  *         使主表体积与索引深度保持稳定。</li>
  * </ol>
@@ -55,16 +55,23 @@ public final class MaintenanceService {
     /**
      * 启动后台任务。
      */
-    public void start() {
+    public void start() { start(null); }
+
+    public void start(Runnable sample) {
+        int interval = ProjectConfig.getInt("chat.server.sampleSeconds", 0);
+        if (sample != null && interval > 0) {
+            scheduler.scheduleWithFixedDelay(sample, interval, interval, TimeUnit.SECONDS);
+        }
+        scheduler.scheduleWithFixedDelay(() -> SessionManager.getInstance().reconcile(), 15, 15, TimeUnit.SECONDS);
         scheduler.scheduleWithFixedDelay(this::sweepTokens,
                 TOKEN_SWEEP_MINUTES, TOKEN_SWEEP_MINUTES, TimeUnit.MINUTES);
-        if (ProjectConfig.getBoolean("chat.maintenance.archiveEnabled", true)) {
+        if (ProjectConfig.getBoolean("chat.maintenance.archiveEnabled", false)) {
             scheduler.scheduleWithFixedDelay(this::archiveMessages,
                     ARCHIVE_INTERVAL_MINUTES, ARCHIVE_INTERVAL_MINUTES, TimeUnit.MINUTES);
             LOGGER.info("后台维护已启动：令牌清理每 " + TOKEN_SWEEP_MINUTES
                     + " 分钟，聊天记录归档每 " + ARCHIVE_INTERVAL_MINUTES + " 分钟");
         } else {
-            LOGGER.info("后台维护已启动：仅令牌清理（归档已按配置关闭）");
+            LOGGER.info("后台维护已启动：在线状态核对与令牌清理（归档已按配置关闭）");
         }
     }
 
@@ -72,7 +79,13 @@ public final class MaintenanceService {
      * 停止后台任务。
      */
     public void stop() {
-        scheduler.shutdownNow();
+        scheduler.shutdown();
+        try {
+            if (!scheduler.awaitTermination(2, TimeUnit.SECONDS)) scheduler.shutdownNow();
+        } catch (InterruptedException e) {
+            scheduler.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
         LOGGER.info("后台维护已停止");
     }
 
@@ -86,7 +99,7 @@ public final class MaintenanceService {
                 LOGGER.info("已清理过期登录令牌 " + removed + " 条");
             }
         } catch (RuntimeException e) {
-            LOGGER.log(Level.WARNING, "清理过期令牌任务异常", e);
+            LOGGER.warning("清理过期令牌任务异常");
         }
     }
 
@@ -103,7 +116,7 @@ public final class MaintenanceService {
                 LOGGER.info("已归档 " + archived + " 条超过 " + keepDays + " 天的已读消息");
             }
         } catch (RuntimeException e) {
-            LOGGER.log(Level.WARNING, "聊天记录归档任务异常", e);
+            LOGGER.warning("聊天记录归档任务异常");
         }
     }
 

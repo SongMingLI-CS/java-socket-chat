@@ -5,8 +5,6 @@ import com.chat.protocol.MessageType;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import com.google.gson.JsonPrimitive;
-import com.google.gson.JsonSyntaxException;
 
 /**
  * WebSocket 与 {@link ChatMessage} 之间的 JSON 编解码器（JsonCodec）。
@@ -21,6 +19,7 @@ import com.google.gson.JsonSyntaxException;
  */
 public final class JsonCodec {
 
+    static final int MAX_INPUT = 64 * 1024;
     private JsonCodec() {
     }
 
@@ -50,13 +49,25 @@ public final class JsonCodec {
      * @return 解析出的消息对象；若格式非法则返回 {@code null}
      */
     public static ChatMessage toChatMessage(String json) {
-        if (json == null || json.trim().isEmpty()) {
+        if (json == null || json.length() > MAX_INPUT || json.trim().isEmpty()) {
             return null;
         }
         try {
             JsonObject obj = JsonParser.parseString(json).getAsJsonObject();
+            MessageType type = MessageType.fromName(readString(obj, "type"));
+            JsonElement body = obj.get("content");
+            if ((type == MessageType.PRIVATE_CHAT || type == MessageType.GROUP_CHAT)
+                    && (body == null || !body.isJsonPrimitive() || !body.getAsJsonPrimitive().isString())) return null;
+            if (body != null && !body.isJsonNull() && !body.isJsonObject()
+                    && (!body.isJsonPrimitive() || !body.getAsJsonPrimitive().isString())) return null;
+            for (String field : new String[]{"timestamp", "status", "msgId"}) {
+                if (!obj.has(field) || obj.get(field).isJsonNull()) continue;
+                JsonElement number = obj.get(field);
+                if (!number.isJsonPrimitive() || !number.getAsJsonPrimitive().isNumber()
+                        || !number.getAsString().matches("[0-9]{1,19}")) return null;
+            }
             return ChatMessage.builder()
-                    .type(MessageType.fromName(readString(obj, "type")))
+                    .type(type)
                     .senderId(readString(obj, "senderId"))
                     .receiverId(readString(obj, "receiverId"))
                     .content(elementToContent(obj.get("content")))
@@ -65,7 +76,7 @@ public final class JsonCodec {
                     .msgId(readNullableLong(obj, "msgId"))
                     .clientMsgId(readString(obj, "clientMsgId"))
                     .build();
-        } catch (JsonSyntaxException | IllegalStateException e) {
+        } catch (RuntimeException e) {
             return null;
         }
     }
@@ -97,7 +108,10 @@ public final class JsonCodec {
      */
     private static String readString(JsonObject obj, String key) {
         JsonElement e = obj.get(key);
-        return (e == null || e.isJsonNull()) ? null : e.getAsString();
+        if (e == null || e.isJsonNull()) return null;
+        if (!e.isJsonPrimitive() || !e.getAsJsonPrimitive().isString() || e.getAsString().length() > 64)
+            throw new IllegalArgumentException("invalid field");
+        return e.getAsString();
     }
 
     private static long readLong(JsonObject obj, String key, long defaultValue) {
@@ -110,28 +124,9 @@ public final class JsonCodec {
         return (e == null || e.isJsonNull()) ? defaultValue : e.getAsInt();
     }
 
-    /**
-     * 将浏览器发来的 content 元素转换为 Java 对象。
-     *
-     * <p>字符串原样保留（私聊文本）；布尔/数字保留其原始类型；
-     * 对象/数组转换为 JSON 字符串（登录/注册载荷，供处理器二次解析）。</p>
-     */
-    private static Object elementToContent(JsonElement e) {
-        if (e == null || e.isJsonNull()) {
-            return null;
-        }
-        if (e.isJsonPrimitive()) {
-            JsonPrimitive p = e.getAsJsonPrimitive();
-            if (p.isString()) {
-                return p.getAsString();
-            }
-            if (p.isBoolean()) {
-                return p.getAsBoolean();
-            }
-            if (p.isNumber()) {
-                return p.getAsNumber();
-            }
-        }
-        return e.toString();
+    /** Chat frames must be text. Object payloads are accepted for control frames only. */
+    private static String elementToContent(JsonElement value) {
+        if (value == null || value.isJsonNull()) return null;
+        return value.isJsonPrimitive() ? value.getAsString() : value.toString();
     }
 }

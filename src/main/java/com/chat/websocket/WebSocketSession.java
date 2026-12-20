@@ -1,58 +1,42 @@
 package com.chat.websocket;
 
+import com.chat.config.ProjectConfig;
 import com.chat.protocol.ChatMessage;
-import com.chat.server.ChannelContext;
-import com.chat.server.Session;
+import com.chat.server.*;
 import org.java_websocket.WebSocket;
-
+import java.nio.charset.StandardCharsets;
 import java.io.IOException;
+import java.util.concurrent.ScheduledFuture;
 
-/**
- * WebSocket 会话（WebSocketSession）。
- *
- * <p>包装一条浏览器 WebSocket 连接，实现 {@link com.chat.server.Session} 接口。
- * 发送时将 {@link ChatMessage} 序列化为 JSON 文本帧；同时持有一个
- * {@link ChannelContext}，供业务处理器通过 {@code ChannelContext.current()} 回填身份。</p>
- *
- * @author java-socket-chat
- * @since 1.1.0
- */
-public class WebSocketSession implements Session {
+public final class WebSocketSession extends Outbound {
+    private final WebSocket socket;
+    private final ChannelContext context;
+    private final ScheduledFuture<?> expiry;
 
-    /** 底层 WebSocket 连接。 */
-    private final WebSocket ws;
-
-    /** 该会话对应的连接上下文。 */
-    private final ChannelContext context = new ChannelContext(this);
-
-    /**
-     * 构造 WebSocket 会话。
-     *
-     * @param ws 已建立的 WebSocket 连接
-     */
-    public WebSocketSession(WebSocket ws) {
-        this.ws = ws;
+    WebSocketSession(WebSocket socket) {
+        this.socket = socket;
+        this.context = new ChannelContext(this, socket.getRemoteSocketAddress().getAddress().getHostAddress());
+        expiry = deadline(() -> {
+            if (context.expireAnonymous()) close();
+        }, Math.max(500, ProjectConfig.getInt("chat.server.authMillis", 60000)));
     }
 
-    /**
-     * 获取该会话的连接上下文（供绑定 ThreadLocal）。
-     *
-     * @return 连接上下文
-     */
-    public ChannelContext getContext() {
-        return context;
+    public ChannelContext getContext() { return context; }
+    @Override protected Packet encode(ChatMessage frame) throws IOException {
+        if (!socket.isOpen()) throw new IOException("closed");
+        String text = JsonCodec.toJson(frame);
+        return new Packet(text.getBytes(StandardCharsets.UTF_8).length + 14, () -> socket.send(text));
     }
-
-    @Override
-    public void send(ChatMessage message) throws IOException {
-        if (!ws.isOpen()) {
-            throw new IOException("WebSocket 连接已关闭");
+    @Override protected boolean buffered() { return socket.hasBufferedData(); }
+    @Override protected void disconnect(boolean graceful) {
+        expiry.cancel(false);
+        if (!socket.isClosed()) {
+            if (graceful) socket.close(1000, "signed out");
+            else socket.closeConnection(1013, "synchronize");
         }
-        ws.send(JsonCodec.toJson(message));
     }
-
-    @Override
-    public void close() {
-        ws.close();
+    @Override public void replaced() {
+        socket.close(4001, "session replaced");
+        expiry.cancel(false);
     }
 }

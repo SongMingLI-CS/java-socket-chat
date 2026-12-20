@@ -45,7 +45,7 @@ public class UserDao {
                 }
             }
         } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "查询用户失败: qqId=" + qqId, e);
+            throw new com.chat.db.Store.Unavailable(e, false);
         }
         return null;
     }
@@ -65,8 +65,7 @@ public class UserDao {
                 return rs.next();
             }
         } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "查询用户是否存在失败: qqId=" + qqId, e);
-            return false;
+            throw new com.chat.db.Store.Unavailable(e, false);
         }
     }
 
@@ -91,14 +90,19 @@ public class UserDao {
             ps.setTimestamp(7, Timestamp.valueOf(createdAt));
             return ps.executeUpdate() > 0;
         } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "保存用户失败: qqId=" + user.getQqId(), e);
-            return false;
+            if (e.getErrorCode() == 1062) return false;
+            throw new com.chat.db.Store.Unavailable(e, false);
         }
     }
 
     /**
      * 将结果集当前行映射为 {@link User} 对象。
      */
+    public boolean upgradePassword(String id, String oldHash, String newHash) {
+        return com.chat.db.Store.transaction(c -> com.chat.db.Store.update(c,
+                "UPDATE users SET password=? WHERE qq_id=? AND BINARY password=BINARY ?", newHash, id, oldHash) == 1);
+    }
+
     private User mapRow(ResultSet rs) throws SQLException {
         User user = new User();
         user.setQqId(rs.getString("qq_id"));
@@ -135,8 +139,7 @@ public class UserDao {
             ps.setString(2, qqId);
             return ps.executeUpdate() > 0;
         } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "更新用户状态失败: qqId=" + qqId, e);
-            return false;
+            throw new com.chat.db.Store.Unavailable(e, false);
         }
     }
 
@@ -156,8 +159,7 @@ public class UserDao {
             ps.setInt(2, User.STATUS_OFFLINE);
             return ps.executeUpdate();
         } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "重置用户在线状态失败", e);
-            return 0;
+            throw new com.chat.db.Store.Unavailable(e, false);
         }
     }
 
@@ -201,8 +203,7 @@ public class UserDao {
             }
             return ps.executeUpdate() > 0;
         } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "更新用户资料失败: qqId=" + qqId, e);
-            return false;
+            throw new com.chat.db.Store.Unavailable(e, false);
         }
     }
 
@@ -211,10 +212,8 @@ public class UserDao {
     /**
      * 按昵称或 QQ 号模糊检索用户（<b>服务端检索</b>）。
      *
-     * <p>改造前前端只能把「好友列表」全部拉到本地再 {@code Array.prototype.filter}，
-     * 既无法搜索非好友用户，也会随数据量增长而拖慢页面。此处改为数据库侧
-     * {@code LIKE} 查询，命中 {@code idx_nickname} 索引或主键前缀，并强制
-     * 结果条数上限。</p>
+     * <p>按字面片段匹配，账号中的下划线也必须真实存在。精确账号优先，
+     * 其余按昵称和账号稳定排序。包含搜索的扫描成本仍需按实际人数测量。</p>
      *
      * @param keyword 关键字（昵称片段或 QQ 号片段）
      * @param limit   最大返回条数（1..100）
@@ -223,22 +222,23 @@ public class UserDao {
     public List<User> search(String keyword, int limit) {
         int size = Math.max(1, Math.min(limit, 100));
         String sql = "SELECT qq_id, nickname, avatar_url, signature, status "
-                + "FROM users WHERE nickname LIKE ? OR qq_id LIKE ? "
-                + "ORDER BY nickname LIMIT ?";
+                + "FROM users WHERE nickname LIKE ? ESCAPE '!' OR qq_id LIKE ? ESCAPE '!' "
+                + "ORDER BY (qq_id=?) DESC, nickname, qq_id LIMIT ?";
         List<User> users = new ArrayList<>();
-        String pattern = "%" + keyword + "%";
+        String pattern = "%" + keyword.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%";
         try (Connection conn = DBUtil.getConnection();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, pattern);
             ps.setString(2, pattern);
-            ps.setInt(3, size);
+            ps.setString(3, keyword);
+            ps.setInt(4, size);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
                     users.add(mapProfileRow(rs));
                 }
             }
         } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "检索用户失败: keyword=" + keyword, e);
+            throw new com.chat.db.Store.Unavailable(e, false);
         }
         return users;
     }
@@ -273,7 +273,7 @@ public class UserDao {
                 }
             }
         } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "批量查询用户资料失败", e);
+            throw new com.chat.db.Store.Unavailable(e, false);
         }
         return users;
     }
@@ -290,8 +290,7 @@ public class UserDao {
              ResultSet rs = ps.executeQuery()) {
             return rs.next() ? rs.getLong("c") : 0L;
         } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "统计用户总数失败", e);
-            return 0L;
+            throw new com.chat.db.Store.Unavailable(e, false);
         }
     }
 

@@ -39,9 +39,6 @@ public final class ProjectConfig {
 
     private static final Logger LOGGER = Logger.getLogger(ProjectConfig.class.getName());
 
-    /** 环境变量前缀。 */
-    private static final String ENV_PREFIX = "CHAT_";
-
     /** 默认配置文件名。 */
     private static final String DEFAULT_CONFIG_FILE = "config/chat.properties";
 
@@ -55,10 +52,12 @@ public final class ProjectConfig {
     private static final Map<String, String> SOURCES = new LinkedHashMap<>();
 
     static {
-        loadFromFile(System.getProperty("chat.config"));
-        loadFromFile(System.getenv("CHAT_CONFIG_PATH"));
-        loadFromFile(DEFAULT_CONFIG_FILE);
-        loadFromFile(LEGACY_CONFIG_FILE);
+        if (!Boolean.getBoolean("chat.config.disableFiles")) {
+            loadFromFile(System.getProperty("chat.config"));
+            loadFromFile(System.getenv("CHAT_CONFIG_PATH"));
+            loadFromFile(DEFAULT_CONFIG_FILE);
+            loadFromFile(LEGACY_CONFIG_FILE);
+        }
     }
 
     private ProjectConfig() {
@@ -168,7 +167,7 @@ public final class ProjectConfig {
         try {
             return Integer.parseInt(value);
         } catch (NumberFormatException e) {
-            LOGGER.warning("配置项 " + key + " 不是合法整数: " + value + "，使用默认值 " + defaultValue);
+            LOGGER.warning("配置项 " + key + " 不是合法整数，使用默认值 " + defaultValue);
             return defaultValue;
         }
     }
@@ -182,7 +181,11 @@ public final class ProjectConfig {
      */
     public static boolean getBoolean(String key, boolean defaultValue) {
         String value = get(key);
-        return value == null ? defaultValue : Boolean.parseBoolean(value);
+        if (value == null) return defaultValue;
+        if ("true".equalsIgnoreCase(value)) return true;
+        if ("false".equalsIgnoreCase(value)) return false;
+        // A typo in verifyOnly must never turn a non-writing start into a migration.
+        throw new IllegalArgumentException("invalid boolean setting " + key);
     }
 
     /**
@@ -213,7 +216,7 @@ public final class ProjectConfig {
      * @return 环境变量名
      */
     public static String toEnvKey(String key) {
-        return key.toUpperCase().replace('.', '_').replace('-', '_');
+        return key.toUpperCase(java.util.Locale.ROOT).replace('.', '_').replace('-', '_');
     }
 
     private static boolean isPresent(String value) {
@@ -221,6 +224,36 @@ public final class ProjectConfig {
     }
 
     /* ==================== 便捷访问器 ==================== */
+
+    /** Reject ambiguous endpoints and switches before a serving process touches a database. */
+    public static void validateServer() {
+        getBoolean("chat.db.verifyOnly", false);
+        getBoolean("chat.maintenance.archiveEnabled", false);
+        getBoolean("chat.server.stopOnEof", false);
+        java.util.Set<Integer> used = new java.util.HashSet<>();
+        requirePort("chat.server.ws.port", 18089, used);
+        if (httpServerEnabled()) requirePort("chat.server.http.port", 8090, used);
+        if (getBoolean("chat.server.socket.enabled", true)) requirePort("chat.server.socket.port", 18088, used);
+        if (get("chat.security.allowedOrigins") != null && getList("chat.security.allowedOrigins").isEmpty())
+            throw new IllegalArgumentException("empty origin list");
+        for (String value : allowedOrigins()) {
+            java.net.URI uri = java.net.URI.create(value);
+            // Browsers use an exact origin: no path, wildcards, user info, query or fragment.
+            if (uri.getHost() == null || uri.getRawUserInfo() != null || !uri.getRawPath().isEmpty()
+                    || uri.getRawQuery() != null || uri.getRawFragment() != null
+                    || uri.getPort() == 0 || uri.getPort() > 65535
+                    || !("https".equals(uri.getScheme()) || "http".equals(uri.getScheme())
+                    && ("localhost".equals(uri.getHost()) || "127.0.0.1".equals(uri.getHost()))))
+                throw new IllegalArgumentException("invalid origin");
+        }
+        int minimum = getInt("chat.security.passwordMinLength", 6);
+        if (minimum < 1 || minimum > 64) throw new IllegalArgumentException("invalid registration minimum");
+    }
+
+    private static void requirePort(String setting, int fallback, java.util.Set<Integer> used) {
+        int port = Integer.parseInt(get(setting, Integer.toString(fallback)));
+        if (port < 1 || port > 65535 || !used.add(port)) throw new IllegalArgumentException("invalid or duplicate port");
+    }
 
     /** @return JDBC 连接串 */
     public static String dbUrl() {
@@ -255,8 +288,7 @@ public final class ProjectConfig {
             throw new IllegalStateException(
                     "未配置数据库口令。请任选一种方式提供：\n"
                             + "  1) 复制 config/chat.properties.example 为 config/chat.properties 并填写 chat.db.password\n"
-                            + "  2) 设置环境变量 CHAT_DB_PASSWORD\n"
-                            + "  3) 启动参数追加 -Dchat.db.password=your_password");
+                            + "  2) 设置环境变量 CHAT_DB_PASSWORD");
         }
         return password;
     }
@@ -296,9 +328,9 @@ public final class ProjectConfig {
         return getBoolean("chat.server.http.enabled", true);
     }
 
-    /** @return Socket 读空闲超时秒数（0 表示不超时） */
+    /** @return Socket 读空闲超时秒数（10–3600 秒） */
     public static int socketReadTimeoutSeconds() {
-        return Math.max(0, getInt("chat.server.socket.readTimeoutSeconds", 120));
+        return Math.min(3600, Math.max(10, getInt("chat.server.socket.readTimeoutSeconds", 120)));
     }
 
     /** @return 心跳间隔秒数 */
@@ -321,9 +353,11 @@ public final class ProjectConfig {
         return Math.max(1, getInt("chat.security.tokenTtlHours", 168));
     }
 
-    /** @return 允许的 WebSocket Origin 白名单（空表示不校验） */
+    /** @return 允许的 WebSocket Origin 白名单（未配置时仅允许本机 HTTP 入口） */
     public static List<String> allowedOrigins() {
-        return getList("chat.security.allowedOrigins");
+        List<String> configured = getList("chat.security.allowedOrigins");
+        if (configured.isEmpty()) return List.of("http://localhost:" + httpPort(), "http://127.0.0.1:" + httpPort());
+        return configured;
     }
 
     /** @return 密码最小长度 */
@@ -377,7 +411,8 @@ public final class ProjectConfig {
         if (value == null) {
             return "(未设置)";
         }
-        boolean sensitive = key != null && (key.contains("password") || key.contains("secret")
+        if (key != null) key = key.toLowerCase(java.util.Locale.ROOT);
+        boolean sensitive = key != null && (key.contains("password") || key.contains("url") || key.contains("db.user") || key.contains("secret")
                 || key.contains("token") || key.contains("key"));
         if (!sensitive) {
             return value;

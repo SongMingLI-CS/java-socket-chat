@@ -1,0 +1,1 @@
+ALTER TABLE friend_requests ADD COLUMN note VARCHAR(120) NULL;

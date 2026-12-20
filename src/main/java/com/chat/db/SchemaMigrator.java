@@ -21,32 +21,13 @@ import java.util.logging.Logger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/**
- * 版本化数据库迁移器（SchemaMigrator）。
- *
- * <p>取代「让使用者手动去 MySQL 里粘贴 {@code schema.sql}」的做法：启动时自动
- * 比对 {@code schema_version} 表与 classpath 下 {@code db/migration/V*.sql}
- * 脚本，把尚未应用的脚本按版本号升序执行，并在同一事务内写入版本记录。</p>
- *
- * <h2>设计要点</h2>
- * <ul>
- *     <li><b>只前进不后退</b>：已记录的版本永不重复执行，脚本本身全部写成
- *         {@code CREATE TABLE IF NOT EXISTS} 等幂等形式；</li>
- *     <li><b>校验和防篡改</b>：脚本的 SHA-256 存入 {@code schema_version.checksum}，
- *         内容被改动而版本号未变时会明确报错；历史遗留行（checksum 为
- *         {@code NULL}）按约定跳过校验，保证向后兼容；</li>
- *     <li><b>库不存在时自动创建</b>：连接串指定的库若尚未创建，会先连接到
- *         服务器级 URL 执行 {@code CREATE DATABASE IF NOT EXISTS}；</li>
- *     <li><b>失败即回滚</b>：单个脚本的语句在一个事务里执行，任一句失败则整个
- *         脚本回滚，不会留下半截结构。</li>
- * </ul>
- *
- * <p><b>绝不</b>删除表、删除列或清空数据：迁移器的职责是补齐结构，
- * 破坏性变更必须由人工评审后以显式脚本形式提交。</p>
- *
- * @author java-socket-chat
- * @since 1.3.0
- */
+import com.chat.config.ProjectConfig;
+import java.sql.DriverManager;
+import java.util.Arrays;
+import java.util.Map;
+import java.util.HashMap;
+
+/** MySQL DDL may commit independently. Validate metadata before recording each step. */
 public final class SchemaMigrator {
 
     private static final Logger LOGGER = Logger.getLogger(SchemaMigrator.class.getName());
@@ -60,21 +41,285 @@ public final class SchemaMigrator {
     /** 迁移脚本文件名模式：{@code V1__初始化.sql}。 */
     private static final Pattern FILE_PATTERN = Pattern.compile("^V(\\d+)__(.+)\\.sql$", Pattern.CASE_INSENSITIVE);
 
+    /** Messages contain only fixed diagnostic labels, manifest versions and expected schema identifiers. */
+    public static final class CheckFailure extends SQLException {
+        private static final long serialVersionUID = 1L;
+        private CheckFailure(String reason) { super(reason); }
+        private CheckFailure(String reason, SQLException cause) { super(reason, cause); }
+    }
+
     private SchemaMigrator() {
     }
 
-    /**
-     * 启动入口：确保数据库与版本表存在，然后应用所有未执行的迁移。
-     *
-     * @return 本次实际执行的迁移脚本数量
-     * @throws SQLException 数据库不可用或迁移失败时抛出
-     */
+    private static final List<Integer> VERSIONS = Arrays.asList(1, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14);
+
     public static int bootstrapAndMigrate() throws SQLException {
-        ensureDatabaseExists();
-        try (Connection conn = ConnectionPool.getInstance().getConnection()) {
-            ensureVersionTable(conn);
-            return applyPending(conn, loadMigrations());
+        return migrate(false);
+    }
+
+    public static int migrate(boolean verifyOnly) throws SQLException {
+        return migrate(verifyOnly, false);
+    }
+
+    public static int migrate(boolean verifyOnly, boolean auditData) throws SQLException {
+        List<Migration> scripts = loadMigrations();
+        List<Integer> versions = new ArrayList<>();
+        for (Migration script : scripts) versions.add(script.version);
+        if (!versions.equals(VERSIONS)) throw new CheckFailure("migration set mismatch");
+        // Dedicated physical connection releases its named lock even when DDL implicitly commits.
+        try (Connection conn = open(ProjectConfig.dbUrl())) {
+            String lock = "chat:" + sha256(conn.getCatalog()).substring(0, 48);
+            if (!"1".equals(Store.scalar(conn, "SELECT GET_LOCK(?,5)", lock)))
+                throw new CheckFailure("another migration is in progress");
+            try {
+                if (!verifyOnly) ensureVersionTable(conn);
+                verifyManifest(conn, scripts, verifyOnly);
+                int count = verifyOnly ? 0 : applyPending(conn, scripts);
+                verifyManifest(conn, scripts, true);
+                if (auditData) verifyData(conn);
+                return count;
+            } finally {
+                Store.scalar(conn, "SELECT RELEASE_LOCK(?)", lock);
+            }
         }
+    }
+
+    private static Connection open(String url) throws SQLException {
+        java.util.Properties p = new java.util.Properties();
+        p.setProperty("user", ProjectConfig.dbUser());
+        p.setProperty("password", ProjectConfig.requirePassword());
+        p.setProperty("connectTimeout", "5000");
+        p.setProperty("socketTimeout", "60000");
+        return DriverManager.getConnection(url, p);
+    }
+
+    private static void verifyManifest(Connection c, List<Migration> scripts, boolean complete) throws SQLException {
+        int index = 0;
+        try (Statement st = c.createStatement();
+             ResultSet r = st.executeQuery("SELECT version,checksum FROM schema_version ORDER BY version")) {
+            while (r.next()) {
+                if (index >= scripts.size() || r.getInt(1) != scripts.get(index).version)
+                    throw new CheckFailure("unknown or noncontiguous migration history");
+                Migration script = scripts.get(index++);
+                String checksum = r.getString(2);
+                // Git on Windows may use CRLF. Only the two byte-exact line-ending variants are accepted.
+                String lf = script.sql.replace("\r\n", "\n");
+                if (!sha256(lf).equals(checksum) && !sha256(lf.replace("\n", "\r\n")).equals(checksum))
+                    throw new CheckFailure("unverified migration V" + script.version);
+            }
+        }
+        if (complete && index != scripts.size()) throw new CheckFailure("pending migration");
+        if (index != 0) {
+            int version = scripts.get(index - 1).version;
+            checkShape(c, version);
+            if (version >= 12) checkSequence(c);
+        }
+    }
+
+    // Explicit maintenance check. All queries share one view of hot and archived rows.
+    // Avoid a full-table scan on each normal application start.
+    private static void verifyData(Connection c) throws SQLException {
+        c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+        c.setReadOnly(true);
+        c.setAutoCommit(false);
+        try {
+            if (Store.scalar(c, "SELECT 1 FROM messages h JOIN messages_archive a USING(msg_id) LIMIT 1") != null)
+                throw new CheckFailure("hot and archive overlap");
+            for (String table : List.of("messages", "messages_archive")) {
+                String sql = "SELECT 1 FROM " + table + " m LEFT JOIN message_request r ON r.msg_id=m.msg_id "
+                        + "WHERE (m.client_msg_id IS NOT NULL AND r.msg_id IS NULL) OR "
+                        + "(r.msg_id IS NOT NULL AND (m.client_msg_id IS NULL OR BINARY m.from_id<>BINARY r.from_id "
+                        + "OR BINARY m.client_msg_id<>r.client_key OR BINARY m.to_id<>BINARY r.to_id "
+                        + "OR BINARY m.msg_type<>BINARY r.msg_type OR m.send_time<>r.saved_at)) LIMIT 1";
+                if (Store.scalar(c, sql) != null) throw new CheckFailure("message receipt mismatch " + table);
+            }
+            if (Store.scalar(c, "SELECT 1 FROM message_request r LEFT JOIN messages h USING(msg_id) "
+                    + "LEFT JOIN messages_archive a USING(msg_id) "
+                    + "WHERE h.msg_id IS NULL AND a.msg_id IS NULL LIMIT 1") != null)
+                throw new CheckFailure("orphan message receipt");
+            if (Store.scalar(c, "SELECT 1 FROM friends f LEFT JOIN friends other ON f.user_id=other.friend_id "
+                    + "AND f.friend_id=other.user_id WHERE other.user_id IS NULL OR f.user_id=f.friend_id LIMIT 1") != null)
+                throw new CheckFailure("unpaired friend relation");
+            if (Store.scalar(c, "SELECT 1 FROM chat_groups g LEFT JOIN group_members m ON m.group_id=g.group_id "
+                    + "AND m.qq_id=g.owner_id WHERE m.qq_id IS NULL LIMIT 1") != null)
+                throw new CheckFailure("missing group owner membership");
+            if (Store.scalar(c, "SELECT 1 FROM group_read gr LEFT JOIN group_members gm USING(group_id,qq_id) "
+                    + "WHERE gm.qq_id IS NULL LIMIT 1") != null)
+                throw new CheckFailure("orphan read cursor");
+            if (Store.scalar(c, "SELECT 1 FROM group_read gr LEFT JOIN messages h ON h.msg_id=gr.last_msg_id "
+                    + "LEFT JOIN messages_archive a ON a.msg_id=gr.last_msg_id WHERE gr.last_msg_id<>0 AND "
+                    + "(COALESCE(h.msg_type,a.msg_type,'')<>'GROUP_CHAT' OR "
+                    + "COALESCE(h.to_id,a.to_id,'')<>CAST(gr.group_id AS CHAR CHARACTER SET utf8mb4) "
+                    + "COLLATE utf8mb4_unicode_ci) LIMIT 1") != null)
+                throw new CheckFailure("invalid group read position");
+            if (Store.scalar(c, "SELECT 1 FROM group_creation gc LEFT JOIN chat_groups g ON g.group_id=gc.group_id "
+                    + "WHERE g.group_id IS NULL OR gc.owner_id<>g.owner_id LIMIT 1") != null)
+                throw new CheckFailure("invalid group creation receipt");
+        } finally {
+            c.rollback();
+            c.setAutoCommit(true);
+            c.setReadOnly(false);
+        }
+    }
+
+    private static void checkSequence(Connection c) throws SQLException {
+        // MySQL caches statistics per session for up to a day by default.
+        try (Statement statement = c.createStatement()) {
+            statement.execute("SET SESSION information_schema_stats_expiry=0");
+        }
+        // A fresh, never-written InnoDB table may report a null counter. Validate
+        // the column separately, then compare only when there are archived IDs.
+        if (Store.scalar(c, "SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() "
+                + "AND table_name='messages' AND column_name='msg_id' AND extra LIKE '%auto_increment%'") == null
+                || Store.scalar(c, "SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() "
+                + "AND table_name='messages' AND COALESCE(auto_increment,1) <= "
+                + "(SELECT MAX(msg_id) FROM messages_archive)") != null)
+            throw new CheckFailure("check restored message sequence");
+    }
+
+    private static void checkShape(Connection c, int version) throws SQLException {
+        Map<String,String> types = new HashMap<>();
+        try (Statement st = c.createStatement();
+             ResultSet r = st.executeQuery("SELECT table_name,column_name,data_type,character_maximum_length "
+                     + "FROM information_schema.columns WHERE table_schema=DATABASE()")) {
+            while (r.next()) {
+                String type = r.getString(3);
+                if (type.equals("varchar") || type.equals("binary") || type.equals("varbinary")) type += r.getString(4);
+                types.put(r.getString(1) + "." + r.getString(2), type);
+            }
+        }
+        require(types, "users.qq_id", "varchar20");
+        require(types, "users.password", "varchar100");
+        require(types, "users.nickname", "varchar50");
+        require(types, "users.avatar_url", "varchar255");
+        require(types, "users.signature", "varchar255");
+        require(types, "users.status", "tinyint");
+        require(types, "friends.user_id", "varchar20");
+        require(types, "friends.friend_id", "varchar20");
+        requireIndex(c, "users", "PRIMARY", "qq_id");
+        requireUnique(c, "friends", "uk_user_friend", "user_id,friend_id");
+        if (version >= 5) {
+            require(types, "messages.msg_id", "bigint");
+            require(types, "messages.client_msg_id", "varchar64");
+            require(types, "messages.content", "text");
+        }
+        if (version >= 6) {
+            for (String table : List.of("messages", "messages_archive")) {
+                require(types, table + ".msg_id", "bigint");
+                require(types, table + ".from_id", "varchar20");
+                require(types, table + ".to_id", "varchar20");
+                require(types, table + ".msg_type", "varchar32");
+                require(types, table + ".content", "text");
+                require(types, table + ".client_msg_id", "varchar64");
+                require(types, table + ".send_time", "datetime");
+                require(types, table + ".is_read", "tinyint");
+                requireIndex(c, table, "PRIMARY", "msg_id");
+            }
+        }
+        if (version >= 7) {
+            require(types, "friend_requests.status", "tinyint");
+            require(types, "friend_requests.id", "bigint");
+            require(types, "friend_requests.from_id", "varchar20");
+            require(types, "friend_requests.to_id", "varchar20");
+            require(types, "friend_requests.created_at", "datetime");
+            require(types, "friend_requests.updated_at", "datetime");
+            requireIndex(c, "friend_requests", "PRIMARY", "id");
+        }
+        if (version >= 8) require(types, "conv_state.peer_id", "varchar20");
+        if (version >= 9) {
+            require(types, "group_members.group_id", "bigint");
+            require(types, "chat_groups.name", "varchar50");
+            require(types, "chat_groups.owner_id", "varchar20");
+            require(types, "chat_groups.group_id", "bigint");
+            require(types, "chat_groups.created_at", "datetime");
+            require(types, "group_members.qq_id", "varchar20");
+            require(types, "group_members.joined_at", "datetime");
+            requireIndex(c, "chat_groups", "PRIMARY", "group_id");
+            requireIndex(c, "group_members", "PRIMARY", "group_id,qq_id");
+        }
+        if (version >= 10) require(types, "user_tokens.qq_id", "varchar20");
+        if (version >= 11) {
+            require(types, "login_sessions.digest", "binary32");
+            require(types, "login_sessions.expire_at", "datetime");
+            require(types, "login_sessions.qq_id", "varchar20");
+            require(types, "conversation_pref.is_group", "tinyint");
+            require(types, "conversation_pref.user_id", "varchar20");
+            require(types, "conversation_pref.peer_id", "varchar20");
+            require(types, "conversation_pref.pinned", "tinyint");
+            require(types, "conversation_pref.hidden", "tinyint");
+            require(types, "group_creation.owner_id", "varchar20");
+            require(types, "group_creation.request_name", "varchar50");
+            require(types, "group_creation.invited", "text");
+            require(types, "group_creation.group_id", "bigint");
+            requireUnique(c, "group_creation", "group_id", "group_id");
+            require(types, "conversation_pref.muted", "tinyint");
+            require(types, "group_read.last_msg_id", "bigint");
+            require(types, "group_creation.request_key", "varbinary256");
+            requireIndex(c, "conversation_pref", "PRIMARY", "user_id,is_group,peer_id");
+            requireIndex(c, "group_read", "PRIMARY", "group_id,qq_id");
+            requireIndex(c, "login_sessions", "PRIMARY", "digest");
+            requireIndex(c, "group_creation", "PRIMARY", "owner_id,request_key");
+        }
+        if (version >= 12) {
+            require(types, "message_request.client_key", "varbinary256");
+            require(types, "message_request.from_id", "varchar20");
+            require(types, "message_request.msg_type", "varchar32");
+            require(types, "message_request.to_id", "varchar20");
+            require(types, "message_request.msg_id", "bigint");
+            require(types, "message_request.saved_at", "datetime");
+            require(types, "message_request.format_version", "smallint");
+            require(types, "conversation_guard.conversation_key", "varbinary64");
+            requireIndex(c, "message_request", "PRIMARY", "from_id,client_key");
+            requireUnique(c, "message_request", "msg_id", "msg_id");
+            requireIndex(c, "conversation_guard", "PRIMARY", "conversation_key");
+        }
+        if (version >= 13) checkNewIndexes(c);
+        if (version >= 14) require(types, "friend_requests.note", "varchar120");
+    }
+
+    private static void require(Map<String,String> types, String key, String expected) throws SQLException {
+        if (!expected.equals(types.get(key))) throw new CheckFailure("unexpected schema: " + key);
+    }
+
+    private static String index(Connection c, String table, String name) throws SQLException {
+        return Store.scalar(c, "SELECT GROUP_CONCAT(IF(sub_part IS NULL,column_name,'prefix') ORDER BY seq_in_index) FROM information_schema.statistics "
+                + "WHERE table_schema=DATABASE() AND table_name=? AND index_name=?", table, name);
+    }
+
+    private static void requireIndex(Connection c, String table, String name, String expected) throws SQLException {
+        if (!expected.equals(index(c, table, name))) throw new CheckFailure("unexpected index: " + table + "." + name);
+    }
+
+    private static void requireUnique(Connection c, String table, String name, String expected) throws SQLException {
+        requireIndex(c, table, name, expected);
+        if (!"0".equals(Store.scalar(c, "SELECT MAX(non_unique) FROM information_schema.statistics "
+                + "WHERE table_schema=DATABASE() AND table_name=? AND index_name=?", table, name))) {
+            throw new CheckFailure("unique index required: " + table + "." + name);
+        }
+    }
+
+    private static void checkNewIndexes(Connection c) throws SQLException {
+        requireIndex(c, "messages", "idx_message_lookup", "from_id,client_msg_id");
+        requireIndex(c, "messages", "idx_kind_peer", "msg_type,to_id,msg_id");
+        if (index(c, "messages", "uk_client_msg") != null) throw new CheckFailure("unexpected legacy index");
+    }
+
+    // MySQL 8 commits ALTER before the version insert. Resume only verified complete shapes.
+    private static boolean alreadyApplied(Connection c, int version) throws SQLException {
+        // Explicit high archive IDs after a restore must not collide with a new hot message.
+        if (version == 12) checkSequence(c);
+        if (version == 12 && Store.scalar(c, "SELECT 1 FROM messages m JOIN messages_archive a "
+                + "ON a.msg_id=m.msg_id LIMIT 1") != null) throw new CheckFailure("reconcile archive before upgrade");
+        if (version == 13 && index(c, "messages", "uk_client_msg") == null) {
+            checkNewIndexes(c);
+            return true;
+        }
+        if (version == 14 && Store.scalar(c, "SELECT 1 FROM information_schema.columns WHERE table_schema=DATABASE() "
+                + "AND table_name='friend_requests' AND column_name='note'") != null) {
+            checkShape(c, 14);
+            return true;
+        }
+        return false;
     }
 
     /**
@@ -169,30 +414,16 @@ public final class SchemaMigrator {
      *
      * @throws SQLException 连接或建库失败时抛出
      */
-    static void ensureDatabaseExists() throws SQLException {
-        String url = com.chat.config.ProjectConfig.dbUrl();
+    public static void initializeDatabase() throws SQLException {
+        String url = ProjectConfig.dbUrl();
         String database = databaseName(url);
-        if (database == null) {
-            return;
-        }
-        String serverUrl = serverUrl(url);
-        try (Connection conn = java.sql.DriverManager.getConnection(
-                serverUrl, com.chat.config.ProjectConfig.dbUser(),
-                com.chat.config.ProjectConfig.requirePassword());
-             Statement stmt = conn.createStatement()) {
+        if (database == null || !database.matches("[a-zA-Z0-9_]{1,64}")) throw new CheckFailure("invalid database name");
+        try (Connection conn = open(serverUrl(url)); Statement stmt = conn.createStatement()) {
             stmt.executeUpdate("CREATE DATABASE IF NOT EXISTS `" + database
                     + "` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
-        } catch (SQLException e) {
-            LOGGER.fine("自动建库跳过（可能是权限不足或库已存在）: " + e.getMessage());
         }
     }
 
-    /**
-     * 从 JDBC URL 中解析出库名。
-     *
-     * @param url 形如 {@code jdbc:mysql://host:3306/db?params}
-     * @return 库名；无法解析时返回 {@code null}
-     */
     static String databaseName(String url) {
         if (url == null) {
             return null;
@@ -231,8 +462,8 @@ public final class SchemaMigrator {
         if (question >= 0) {
             hostPort = hostPort.substring(0, question);
         }
-        return prefix + hostPort + "/?useUnicode=true&characterEncoding=utf8&useSSL=false"
-                + "&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true";
+        int q = url.indexOf('?');
+        return prefix + hostPort + "/" + (q >= 0 ? url.substring(q) : "");
     }
 
     /**
@@ -245,7 +476,7 @@ public final class SchemaMigrator {
         String ddl = "CREATE TABLE IF NOT EXISTS " + VERSION_TABLE + " ("
                 + "version INT NOT NULL COMMENT '迁移版本号',"
                 + "description VARCHAR(255) NOT NULL COMMENT '迁移描述',"
-                + "checksum VARCHAR(64) DEFAULT NULL COMMENT '迁移脚本 SHA-256（旧行留空则跳过校验）',"
+                + "checksum VARCHAR(64) DEFAULT NULL COMMENT '迁移脚本 SHA-256（缺失须核对）',"
                 + "applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '应用时间',"
                 + "PRIMARY KEY (version)"
                 + ") ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci"
@@ -270,12 +501,7 @@ public final class SchemaMigrator {
         for (Migration migration : migrations) {
             String appliedChecksum = appliedChecksum(conn, migration.getVersion());
             if (appliedChecksum != null) {
-                // 历史遗留行 checksum 为 NULL：跳过校验，保证老库可平滑接入
-                if (!appliedChecksum.isEmpty() && !appliedChecksum.equals(migration.getChecksum())) {
-                    throw new SQLException("迁移脚本内容与已应用版本不一致（版本 " + migration.getVersion()
-                            + "，" + migration.getResource() + "）。请勿修改已发布的迁移脚本，"
-                            + "如需变更请新增更高版本号的脚本。");
-                }
+                // verifyManifest already checked all applied bytes before any pending writes.
                 continue;
             }
             pending.add(migration);
@@ -316,7 +542,7 @@ public final class SchemaMigrator {
     }
 
     /**
-     * 执行单个迁移脚本并记录版本（同一事务，失败整体回滚）。
+     * 执行单个迁移并核实结构后登记版本。MySQL DDL 可能隐式提交，不能靠 rollback 撤回。
      *
      * @param conn      数据库连接
      * @param migration 迁移脚本
@@ -326,11 +552,12 @@ public final class SchemaMigrator {
         boolean originalAutoCommit = conn.getAutoCommit();
         conn.setAutoCommit(false);
         try {
-            try (Statement stmt = conn.createStatement()) {
-                for (String sql : splitSql(migration.getSql())) {
-                    stmt.execute(sql);
+            if (!alreadyApplied(conn, migration.version)) {
+                try (Statement stmt = conn.createStatement()) {
+                    for (String sql : splitSql(migration.getSql())) stmt.execute(sql);
                 }
             }
+            checkShape(conn, migration.version);
             try (PreparedStatement ps = conn.prepareStatement(
                     "INSERT INTO " + VERSION_TABLE + " (version, description, checksum) VALUES (?, ?, ?)")) {
                 ps.setInt(1, migration.getVersion());
@@ -342,7 +569,8 @@ public final class SchemaMigrator {
             LOGGER.info("已应用迁移 V" + migration.getVersion() + "__" + migration.getDescription());
         } catch (SQLException e) {
             conn.rollback();
-            throw new SQLException("迁移脚本执行失败: " + migration.getResource() + " -> " + e.getMessage(), e);
+            if (e instanceof CheckFailure) throw e;
+            throw new CheckFailure("apply V" + migration.version, e);
         } finally {
             conn.setAutoCommit(originalAutoCommit);
         }
@@ -485,4 +713,3 @@ public final class SchemaMigrator {
         }
     }
 }
-

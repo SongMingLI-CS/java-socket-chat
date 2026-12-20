@@ -25,12 +25,14 @@ class CoreUtilsTest {
     /* ==================== PasswordUtil ==================== */
 
     @Test
-    @DisplayName("哈希结果为 64 位十六进制，且同样输入结果稳定")
-    void hashIsStableHex() {
-        String hash = PasswordUtil.hash("secret123");
-        assertEquals(64, hash.length());
-        assertTrue(hash.matches("[0-9a-f]{64}"), "应为小写十六进制: " + hash);
-        assertEquals(hash, PasswordUtil.hash("secret123"), "同样输入必须得到同样哈希");
+    @DisplayName("同一口令使用独立的盐，编码不会超出数据库字段")
+    void hashUsesIndependentSalt() {
+        String first = PasswordUtil.hash("fixture-one");
+        assertTrue(first.length() <= 100);
+        assertFalse(PasswordUtil.legacy(first));
+        assertNotEquals(first, PasswordUtil.hash("fixture-one"));
+        assertTrue(PasswordUtil.verify("fixture-one", first));
+        assertFalse(PasswordUtil.verify("fixture-one", first.substring(1)));
     }
 
     @Test
@@ -59,7 +61,7 @@ class CoreUtilsTest {
     @Test
     @DisplayName("verify 对大小写不同的十六进制哈希同样认可")
     void verifyIsCaseInsensitive() {
-        String hash = PasswordUtil.hash("Abc12345").toUpperCase();
+        String hash = com.chat.db.SchemaMigrator.sha256("Abc12345").toUpperCase();
         assertTrue(PasswordUtil.verify("Abc12345", hash));
     }
 
@@ -162,5 +164,26 @@ class CoreUtilsTest {
             sb.append('a');
         }
         assertThrows(ValidationException.class, () -> Validator.checkClientMsgId(sb.toString()));
+    }
+
+    @Test
+    void profileTextRejectsEmptyAndUnsafeValuesWithoutBreakingEmoji() {
+        assertEquals("骑行 🚴‍♀️", Validator.singleLine("  骑行 🚴‍♀️ ", 12, "昵称", true));
+        org.junit.jupiter.api.Assertions.assertNull(Validator.singleLine(null, 50, "签名", false));
+        assertEquals("", Validator.singleLine("\u3000\u200b", 50, "签名", false));
+        for (String text : new String[]{"\u3000\u00a0", "\u200d", "a\nb", "\u001b", "a\u202eb", "\ud800", "x".repeat(51)}) {
+            assertThrows(ValidationException.class, () -> Validator.singleLine(text, 50, "昵称", true));
+        }
+    }
+
+    @Test
+    void registrationPolicyDoesNotChangeAnExistingPassword() {
+        assertEquals("  old ", Validator.loginPassword("  old "));
+        assertEquals("abc", Validator.loginPassword("abc"));
+        assertEquals(" hi there ", Validator.requirePassword(" hi there "));
+        for (String text : new String[]{"      ", "\u3000".repeat(8), "a\nhello", "\udc00hello"}) {
+            assertThrows(ValidationException.class, () -> Validator.requirePassword(text));
+        }
+        assertThrows(ValidationException.class, () -> Validator.loginPassword("x".repeat(65)));
     }
 }

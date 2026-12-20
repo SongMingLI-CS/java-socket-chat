@@ -61,6 +61,7 @@ public final class Reply {
                 .type(type)
                 .senderId(SYSTEM_SENDER)
                 .receiverId(receiverId != null ? receiverId : "")
+                .clientMsgId(context.requestTag())
                 .content(json)
                 .build();
         try {

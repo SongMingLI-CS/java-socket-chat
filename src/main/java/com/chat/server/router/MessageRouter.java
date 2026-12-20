@@ -40,10 +40,7 @@ import java.util.logging.Logger;
  * MessageRouter.getInstance().route(message);
  * }</pre>
  *
- * <p><b>关于包扫描：</b>当前实现支持开发环境下 classpath 为目录（{@code file:} 协议）的扫描；
- * 若部署为可执行 jar（{@code jar:} 协议），建议改用成熟的类路径扫描库
- * （如 <a href="https://github.com/classgraph/classgraph">ClassGraph</a> 或 Reflections），
- * 或扩展本类的 {@code scanJar} 逻辑。</p>
+ * <p>通过 ClasspathResources 扫描解包目录与可执行 JAR，启动阶段核实处理器集合。</p>
  *
  * @author java-socket-chat
  * @since 1.0.0
@@ -76,7 +73,7 @@ public final class MessageRouter {
     }
 
     /**
-     * 手动注册一个消息处理器（也可用于运行期热插拔或单元测试）。
+     * 启动时注册处理器，同一类型不允许不同实现。
      *
      * @param type    消息类型
      * @param handler 处理器实例
@@ -85,10 +82,9 @@ public final class MessageRouter {
         if (type == null || handler == null) {
             throw new IllegalArgumentException("type 与 handler 均不能为 null");
         }
-        MessageProcessor previous = handlers.put(type, handler);
-        if (previous != null) {
-            LOGGER.warning("消息类型 " + type + " 的处理器被覆盖："
-                    + previous.getClass().getName() + " -> " + handler.getClass().getName());
+        MessageProcessor previous = handlers.putIfAbsent(type, handler);
+        if (previous != null && previous.getClass() != handler.getClass()) {
+            throw new IllegalStateException("Duplicate handler for " + type);
         }
     }
 
@@ -152,6 +148,8 @@ public final class MessageRouter {
             MessageProcessor handler = (MessageProcessor) clazz.getDeclaredConstructor().newInstance();
             register(annotation.type(), handler);
             return 1;
+        } catch (IllegalStateException conflict) {
+            throw conflict;
         } catch (Exception e) {
             // 类加载或实例化失败（如内部类、无无参构造），跳过并记录
             LOGGER.log(Level.WARNING, "跳过无法实例化的处理器: " + className, e);
@@ -167,43 +165,55 @@ public final class MessageRouter {
      *         若被限流、未登录、类型非法或未注册处理器，返回 {@code false}
      */
     public boolean route(ChatMessage message) {
-        if (message == null || message.getType() == null) {
-            LOGGER.warning("收到非法消息（null 或缺少 type），已忽略");
-            return false;
+        ChannelContext c = ChannelContext.current();
+        if (c == null || message == null || message.getType() == null) return false;
+        synchronized (c.requestLock) {
+            if (c.isClosed()) return false;
+            String tag = message.getClientMsgId();
+            c.setRequestTag(tag != null && tag.length() <= 64 ? tag : null);
+            try {
+                if (!RateLimiter.getInstance().tryAcquire(c)) {
+                    Reply.error(c, ErrorCode.RATE_LIMITED, null);
+                    return false;
+                }
+                SessionManager manager = SessionManager.getInstance();
+                if (!isPublicType(message.getType()) && !manager.current(c)) {
+                    Reply.error(c, ErrorCode.UNAUTHENTICATED, null);
+                    return false;
+                }
+                MessageProcessor handler = handlers.get(message.getType());
+                if (handler == null) {
+                    Reply.error(c, ErrorCode.INVALID_REQUEST, "不支持的消息类型");
+                    return false;
+                }
+                handler.handle(message, manager);
+                return true;
+            } catch (com.chat.util.ValidationException e) {
+                Reply.error(c, e.getErrorCode(), e.getMessage());
+            } catch (com.chat.db.Store.Unavailable e) {
+                Reply.error(c, ErrorCode.SERVICE_UNAVAILABLE,
+                        e.uncertain ? "提交结果待核实，请查询原操作" : "服务暂不可用，请稍后重试");
+            } catch (IllegalArgumentException | UnsupportedOperationException e) {
+                Reply.error(c, ErrorCode.INVALID_REQUEST, null);
+            } catch (Exception e) {
+                LOGGER.warning("Handler failed: " + message.getType() + " " + e.getClass().getSimpleName());
+                Reply.error(c, ErrorCode.INTERNAL_ERROR, null);
+            } finally {
+                c.setRequestTag(null);
+            }
         }
-        ChannelContext context = ChannelContext.current();
+        return false;
+    }
 
-        // 1) 连接级限流：防暴力猜口令、防注册刷表
-        if (!RateLimiter.getInstance().tryAcquire(context)) {
-            Reply.error(context, ErrorCode.RATE_LIMITED, null);
-            return false;
+    public synchronized void requireHandlers() {
+        for (MessageType type : MessageType.values()) {
+            if ((type.name().endsWith("_REQ") || type == MessageType.HEARTBEAT
+                    || type == MessageType.FRIEND_REQ_CREATE || type == MessageType.FRIEND_REQ_LIST || type == MessageType.FRIEND_REQ_HANDLE
+                    || type == MessageType.PRIVATE_CHAT || type == MessageType.GROUP_CHAT)
+                    && !handlers.containsKey(type)) {
+                throw new IllegalStateException("Missing handler: " + type);
+            }
         }
-
-        // 2) 统一登录门禁：除注册/登录/心跳外，其余消息必须先完成认证。
-        //    改造前每个处理器各自判断，一旦漏判就是一个未授权写入点。
-        if (!isPublicType(message.getType()) && (context == null || !context.isLoggedIn())) {
-            Reply.error(context, ErrorCode.UNAUTHENTICATED, null);
-            return false;
-        }
-
-        MessageProcessor handler = handlers.get(message.getType());
-        if (handler == null) {
-            LOGGER.warning("未找到处理 [" + message.getType() + "] 的处理器，已忽略");
-            Reply.error(context, ErrorCode.INVALID_REQUEST, "不支持的消息类型: " + message.getType());
-            return false;
-        }
-
-        // 3) 兜底异常处理：单个处理器的意外异常不应击穿连接、也不应让客户端无限等待。
-        //    改造前这里没有任何保护，一次 NullPointerException 就会让连接线程退出，
-        //    客户端表现为「发送后毫无反应」。
-        try {
-            handler.handle(message, SessionManager.getInstance());
-        } catch (Exception e) {
-            LOGGER.log(Level.SEVERE, "处理 " + message.getType() + " 时发生未预期异常", e);
-            Reply.error(context, ErrorCode.INTERNAL_ERROR, null);
-            return false;
-        }
-        return true;
     }
 
     /**

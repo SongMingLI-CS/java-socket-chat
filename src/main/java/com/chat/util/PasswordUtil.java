@@ -1,67 +1,76 @@
 package com.chat.util;
 
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
+import java.util.Arrays;
+import java.util.Base64;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
 
-/**
- * 密码工具类（PasswordUtil）。
- *
- * <p>使用 SHA-256 对密码做单向哈希，避免明文落库。注册时调用 {@link #hash(String)}
- * 存储哈希值，登录时调用 {@link #verify(String, String)} 比对。</p>
- *
- * <p><b>说明：</b>生产环境建议使用带盐的 BCrypt / Argon2 等慢哈希算法以抵抗彩虹表
- * 与暴力破解；此处为保持项目零额外依赖，采用 JDK 自带的 SHA-256 作为演示实现。</p>
- *
- * @author java-socket-chat
- * @since 1.0.0
- */
+/** Versioned PBKDF2 from the JDK provider. Old SHA-256 records are read only for login migration. */
 public final class PasswordUtil {
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private static final int ITERATIONS = 600_000;
+    private static final String PREFIX = "pbkdf2-sha256$";
+    private static final Base64.Encoder ENCODE = Base64.getUrlEncoder().withoutPadding();
+    private PasswordUtil() {}
 
-    /** 哈希算法。 */
-    private static final String ALGORITHM = "SHA-256";
-
-    private PasswordUtil() {
+    public static String hash(String raw) {
+        if (raw == null) throw new IllegalArgumentException("missing password");
+        byte[] salt = new byte[16];
+        RANDOM.nextBytes(salt);
+        return PREFIX + ITERATIONS + "$" + ENCODE.encodeToString(salt) + "$"
+                + ENCODE.encodeToString(derive(raw, salt, ITERATIONS));
     }
 
-    /**
-     * 计算明文密码的 SHA-256 十六进制哈希。
-     *
-     * @param rawPassword 明文密码
-     * @return 64 位十六进制哈希串
-     */
-    public static String hash(String rawPassword) {
+    private static byte[] derive(String raw, byte[] salt, int rounds) {
+        char[] chars = raw.toCharArray();
+        PBEKeySpec spec = new PBEKeySpec(chars, salt, rounds, 256);
         try {
-            MessageDigest md = MessageDigest.getInstance(ALGORITHM);
-            byte[] digest = md.digest(rawPassword.getBytes(StandardCharsets.UTF_8));
-            return toHex(digest);
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("不支持的哈希算法: " + ALGORITHM, e);
+            return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded();
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("PBKDF2 provider unavailable", e);
+        } finally {
+            Arrays.fill(chars, '\0');
+            spec.clearPassword();
         }
     }
 
-    /**
-     * 校验明文密码是否与已存储的哈希值匹配。
-     *
-     * @param rawPassword 用户输入的明文密码
-     * @param hashed      数据库中存储的哈希值
-     * @return 匹配返回 {@code true}
-     */
-    public static boolean verify(String rawPassword, String hashed) {
-        if (hashed == null || rawPassword == null) {
+    public static boolean legacy(String stored) {
+        return stored != null && stored.matches("[0-9A-Fa-f]{64}");
+    }
+
+    public static boolean verify(String raw, String stored) {
+        if (raw == null || stored == null) return false;
+        if (legacy(stored)) {
+            byte[] bytes = new byte[32];
+            for (int i = 0; i < bytes.length; i++) {
+                bytes[i] = (byte) Integer.parseInt(stored.substring(i * 2, i * 2 + 2), 16);
+            }
+            return MessageDigest.isEqual(bytes, digest(raw));
+        }
+        if (!stored.startsWith(PREFIX)) return false;
+        try {
+            String[] fields = stored.split("\\$", -1);
+            if (fields.length != 4) return false;
+            int rounds = Integer.parseInt(fields[1]);
+            if (rounds != ITERATIONS) return false;
+            byte[] salt = Base64.getUrlDecoder().decode(fields[2]);
+            byte[] reference = Base64.getUrlDecoder().decode(fields[3]);
+            return salt.length == 16 && reference.length == 32
+                    && MessageDigest.isEqual(reference, derive(raw, salt, rounds));
+        } catch (IllegalArgumentException malformed) {
             return false;
         }
-        return hashed.equalsIgnoreCase(hash(rawPassword));
     }
 
-    /**
-     * 将字节数组转为小写十六进制字符串。
-     */
-    private static String toHex(byte[] bytes) {
-        StringBuilder sb = new StringBuilder(bytes.length * 2);
-        for (byte b : bytes) {
-            sb.append(String.format("%02x", b));
+    public static byte[] digest(String value) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException(e);
         }
-        return sb.toString();
     }
 }

@@ -52,10 +52,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * @author java-socket-chat
  * @since 1.3.0
  */
+@org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named = "CHAT_RUN_DATABASE_TESTS", matches = "true")
 class ChatEndToEndTest {
 
     /** 测试用 WebSocket 端口（与生产端口隔离）。 */
-    private static final int PORT = 19089;
+    private static final int PORT = Integer.getInteger("chat.test.wsPort", 19089);
 
     private static final String RUN = "e2e" + (System.currentTimeMillis() % 1000000);
 
@@ -63,6 +64,7 @@ class ChatEndToEndTest {
 
     @BeforeAll
     static void startServer() throws Exception {
+        com.chat.db.TestDatabase.requireDisposable();
         SchemaMigrator.bootstrapAndMigrate();
         int handlers = MessageRouter.getInstance().scan("com.chat.server.handler");
         assertTrue(handlers >= 15, "处理器注册数量异常，实际: " + handlers);
@@ -84,7 +86,29 @@ class ChatEndToEndTest {
     @AfterAll
     static void stopServer() throws InterruptedException {
         if (server != null) {
-            server.stop(500);
+            server.shutdown();
+        }
+    }
+
+    @Test
+    void invalidNamesAndEmptyPasswordsCannotCreateOrSilentlyChangeAnAccount() throws Exception {
+        String id = RUN + "profile";
+        try (TestClient c = newClient()) {
+            for (String[] input : new String[][]{{"      ", "同学"}, {"pw123456", "甲\n乙"}, {"pw123456", "\u3000"}}) {
+                c.sendBusiness("REGISTER_REQ", payload().add("qqId", id).add("password", input[0])
+                        .add("nickname", input[1]).toString());
+                assertFalse(payloadOf(c.awaitType("REGISTER_RESP", 5000)).get("success").getAsBoolean());
+            }
+            registerAndLogin(c, id, "同学", "  keep space  ");
+            for (String bad : new String[]{"", "\u200b", "甲\u001b乙"}) {
+                c.sendBusiness("PROFILE_UPDATE_REQ", payload().add("nickname", bad).add("signature", "no").toString());
+                assertFalse(payloadOf(c.awaitType("PROFILE_UPDATE_RESP", 5000)).get("success").getAsBoolean());
+            }
+            c.sendBusiness("PROFILE_UPDATE_REQ", payload().add("signature", "正在骑车 🚴").toString());
+            JsonObject good = payloadOf(c.awaitType("PROFILE_UPDATE_RESP", 5000));
+            assertTrue(good.get("success").getAsBoolean());
+            assertEquals("同学", good.get("nickname").getAsString());
+            assertEquals("正在骑车 🚴", good.get("signature").getAsString());
         }
     }
 
@@ -159,12 +183,22 @@ class ChatEndToEndTest {
             assertTrue(containsMsgId(historyPayload.getAsJsonArray("messages"), msgId),
                     "历史接口应返回刚发送的消息");
 
+            clientB.sendBusiness("CONVERSATION_LIST_REQ", "{}");
+            JsonObject before = payloadOf(clientB.awaitType("CONVERSATION_LIST_RESP", 5000));
+            assertEquals(1, findConversation(before, alice).get("unread").getAsInt());
+            assertEquals(1, before.get("unreadTotal").getAsInt());
+
             // ---- 7. Bob 上报已读 ----
             clientB.sendBusiness("MSG_READ_REQ", payload()
                     .add("peerId", alice).add("lastMsgId", msgId).toString());
             JsonObject readResp = clientB.awaitType("MSG_READ_RESP", 5000);
             assertTrue(payloadOf(readResp).get("success").getAsBoolean());
             assertTrue(payloadOf(readResp).get("updated").getAsInt() >= 1, "至少应标记一条为已读");
+
+            clientB.sendBusiness("CONVERSATION_LIST_REQ", "{}");
+            JsonObject after = payloadOf(clientB.awaitType("CONVERSATION_LIST_RESP", 5000));
+            assertEquals(0, findConversation(after, alice).get("unread").getAsInt());
+            assertEquals(0, after.get("unreadTotal").getAsInt());
 
             // ---- 8. 会话列表反映最后消息与未读 ----
             clientA.sendBusiness("CONVERSATION_LIST_REQ", "{}");
@@ -261,7 +295,7 @@ class ChatEndToEndTest {
         // 先直接核对数据库：登出必须物理删除令牌，而不是仅仅断开连接
         org.junit.jupiter.api.Assertions.assertNull(
                 new com.chat.dao.UserTokenDao().findByToken(token),
-                "登出后令牌必须已从 user_tokens 表删除");
+                "登出后令牌摘要必须已从 login_sessions 表删除");
 
         try (TestClient third = newClient()) {
             third.sendBusiness("LOGIN_REQ", payload().add("token", token).toString());
@@ -271,9 +305,176 @@ class ChatEndToEndTest {
         }
     }
 
-    /* ==================== 断言与请求辅助 ==================== */
+    @Test
+    void unreadTotalIncludesVisibleNonFriendsAndGroupsOnly() throws Exception {
+        String me = RUN + "viewer", other = RUN + "outside";
+        String pass = java.util.UUID.randomUUID().toString();
+        try (TestClient viewer = newClient(); TestClient sender = newClient()) {
+            registerAndLogin(viewer, me, "成员", pass);
+            registerAndLogin(sender, other, "私聊对象", pass);
+            sender.sendChat("PRIVATE_CHAT", me, "陌生人的消息", "unread-direct");
+            sender.awaitType("MSG_ACK", 4000);
+            String group = String.valueOf(new com.chat.dao.ChatGroupDao().create("群",other,java.util.List.of(me)));
+            sender.sendChat("GROUP_CHAT", group, "小组消息", "unread-group");
+            sender.awaitType("MSG_ACK", 4000);
+            viewer.sendBusiness("FRIEND_LIST_REQ", "{}");
+            JsonObject first = payloadOf(viewer.awaitType("FRIEND_LIST_RESP", 4000));
+            assertEquals(0, first.getAsJsonArray("friends").size());
+            assertEquals(2, first.get("unreadTotal").getAsInt());
+            assertEquals(0, first.get("friendsUnreadTotal").getAsInt());
+            new com.chat.dao.FriendDao().addFriendship(me, other);
+            com.chat.dao.ConversationStateDao prefs = new com.chat.dao.ConversationStateDao();
+            prefs.apply(me, group, true, null, null, true);
+            viewer.sendBusiness("FRIEND_LIST_REQ", "{}");
+            JsonObject masked = payloadOf(viewer.awaitType("FRIEND_LIST_RESP", 4000));
+            assertEquals(1, masked.get("unreadTotal").getAsInt());
+            assertEquals(1, masked.get("friendsUnreadTotal").getAsInt());
+            assertEquals(1, masked.getAsJsonArray("friends").get(0).getAsJsonObject().get("unread").getAsInt());
+            prefs.apply(me, other, false, null, true, null);
+            viewer.sendBusiness("FRIEND_LIST_REQ", "{}");
+            assertEquals(0,payloadOf(viewer.awaitType("FRIEND_LIST_RESP",4000)).get("unreadTotal").getAsInt());
+            viewer.sendBusiness("CONVERSATION_LIST_REQ", "{}");
+            assertEquals(0,payloadOf(viewer.awaitType("CONVERSATION_LIST_RESP",4000)).get("unreadTotal").getAsInt());
+        }
+    }
 
-    /** 取出帧载荷（服务端把结构化数据放在 content 的 JSON 字符串里）。 */
+    @Test
+    void bindingReplacementAndLostReceiptRecovery() throws Exception {
+        String me = RUN + "bind1", peer = RUN + "bind2";
+        String pass = java.util.UUID.randomUUID().toString();
+        try (TestClient first = newClient(); TestClient second = newClient(); TestClient other = newClient()) {
+            registerAndLogin(first, me, "甲", pass);
+            registerAndLogin(other, peer, "乙", pass);
+            first.sendBusiness("LOGIN_REQ", com.chat.protocol.Json.toJson(
+                    java.util.Map.of("username",peer,"password",pass)));
+            assertEquals("CONFLICT",payloadOf(first.awaitType("LOGIN_RESP",4000)).get("code").getAsString());
+            first.sendChat("PRIVATE_CHAT",peer,"一条消息","ack-key");
+            JsonObject saved = payloadOf(first.awaitType("MSG_ACK",4000));
+            long id = saved.get("msgId").getAsLong();
+            assertEquals(me,other.awaitType("PRIVATE_CHAT",3000).get("senderId").getAsString());
+            login(second,me,pass);
+            first.shutdown();
+            second.sendBusiness("MSG_STATUS_REQ","{\"clientMsgId\":\"ack-key\"}");
+            JsonObject status = payloadOf(second.awaitType("MSG_STATUS_RESP",4000));
+            assertEquals(id,status.getAsJsonObject("message").get("msgId").getAsLong());
+            second.sendChat("PRIVATE_CHAT",peer,"一条消息","ack-key");
+            JsonObject again = payloadOf(second.awaitType("MSG_ACK",4000));
+            assertTrue(again.get("replayed").getAsBoolean());
+            assertEquals(saved.get("timestamp"),again.get("timestamp"));
+            assertEquals(id,again.get("msgId").getAsLong());
+            org.junit.jupiter.api.Assertions.assertNull(other.awaitType("PRIVATE_CHAT",350));
+            other.sendChat("PRIVATE_CHAT",me,"仍能收到","after");
+            assertEquals("仍能收到",second.awaitType("PRIVATE_CHAT",4000).get("content").getAsString());
+            assertTrue(SessionManager.getInstance().isOnline(me));
+        }
+    }
+
+    @Test
+    void loopbackNativeAndWebSocketShareIdentityHistoryAndScope() throws Exception {
+        String me = RUN + "wire1", peer = RUN + "wire2", third = RUN + "wire3";
+        String pass = java.util.UUID.randomUUID().toString();
+        try (TestClient web = newClient(); TestClient setup = newClient(); TestClient nonMember = newClient();
+             java.net.ServerSocket listener = new java.net.ServerSocket(0,2,java.net.InetAddress.getByName("127.0.0.1"))) {
+            registerAndLogin(setup,me,"TCP",pass);
+            registerAndLogin(web,peer,"网页",pass);
+            registerAndLogin(nonMember,third,"无权限",pass);
+            java.util.concurrent.CompletableFuture<Void> finished = java.util.concurrent.CompletableFuture.runAsync(()->{
+                try { new ClientHandler(listener.accept()).run(); }
+                catch (java.io.IOException e) { throw new java.util.concurrent.CompletionException(e); }
+            });
+            try (com.chat.client.ChatClient nativeClient = new com.chat.client.ChatClient("127.0.0.1",listener.getLocalPort())) {
+                String request = com.chat.protocol.Json.toJson(java.util.Map.of("username",me,
+                        "password",pass,"rememberRequested",false));
+                nativeClient.send(nativeRequest("LOGIN_REQ",null,request,"login1"));
+                com.google.gson.JsonObject session = com.chat.protocol.Json.parseObject(
+                        next(nativeClient,"LOGIN_RESP").getContentAsString());
+                assertTrue(session.get("success").getAsBoolean());
+                assertFalse(session.get("resumeAvailable").getAsBoolean());
+                assertFalse(session.has("token"));
+                nativeClient.send(nativeRequest("LOGIN_REQ",null,request,"login2"));
+                assertEquals("CONFLICT",com.chat.protocol.Json.parseObject(
+                        next(nativeClient,"LOGIN_RESP").getContentAsString()).get("code").getAsString());
+                String body = "{\"保留\":\"文本\"}\n第二行 👋";
+                nativeClient.send(nativeRequest("PRIVATE_CHAT",peer,body,"tcp-to-web"));
+                assertEquals("tcp-to-web",next(nativeClient,"MSG_ACK").getClientMsgId());
+                assertEquals(body,web.awaitType("PRIVATE_CHAT",4000).get("content").getAsString());
+                web.sendChat("PRIVATE_CHAT",me,body,"web-to-tcp");
+                assertEquals(body,next(nativeClient,"PRIVATE_CHAT").getContentAsString());
+                long group = new com.chat.dao.ChatGroupDao().create("互通",me,java.util.List.of(peer));
+                String groupHistory = com.chat.protocol.Json.toJson(java.util.Map.of("peerId",Long.toString(group),"group",true));
+                web.sendChat("GROUP_CHAT",Long.toString(group),body,"group-tcp");
+                assertEquals(body,next(nativeClient,"GROUP_CHAT").getContentAsString());
+                nativeClient.send(nativeRequest("CHAT_HISTORY_REQ",null,groupHistory,"history"));
+                assertTrue(historyContainsText(payloadOfContent(next(nativeClient,"CHAT_HISTORY_RESP")),body));
+                nonMember.sendBusiness("CHAT_HISTORY_REQ",groupHistory);
+                JsonObject rejection = payloadOf(nonMember.awaitType("ERROR",4000));
+                assertEquals("FORBIDDEN",rejection.get("code").getAsString());
+                assertFalse(rejection.has("messages"));
+                long inaccessible = new com.chat.dao.ChatGroupDao().create("其他",third,java.util.List.of(peer));
+                nativeClient.send(nativeRequest("CHAT_HISTORY_REQ",null,
+                        com.chat.protocol.Json.toJson(java.util.Map.of("peerId",Long.toString(inaccessible),"group",true)),"other"));
+                assertEquals("FORBIDDEN",payloadOfContent(next(nativeClient,"ERROR")).get("code").getAsString());
+                nativeClient.send(nativeRequest("LOGOUT_REQ",null,"{}","exit"));
+                assertEquals("complete",payloadOfContent(next(nativeClient,"LOGOUT_RESP")).get("revocation").getAsString());
+            }
+            finished.get(5,java.util.concurrent.TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void blockedWebSocketDoesNotHoldGroupOrLoseHistory() throws Exception {
+        String owner = RUN + "sq1", blocked = RUN + "sq2", reader = RUN + "sq3";
+        String pass = java.util.UUID.randomUUID().toString();
+        SessionManager sessions = SessionManager.getInstance();
+        try (TestClient a = newClient(); TestClient slow = newClient(); TestClient b = newClient()) {
+            registerAndLogin(a,owner,"发信",pass);
+            registerAndLogin(slow,blocked,"暂停",pass);
+            registerAndLogin(b,reader,"接收",pass);
+            String group = Long.toString(new com.chat.dao.ChatGroupDao().create(
+                    "本机排队",owner,List.of(blocked,reader)));
+            slow.paused = true;
+            slow.getSocket().setReceiveBufferSize(8192);
+            Outbound queue = (Outbound) sessions.getSession(blocked);
+            com.chat.protocol.ChatMessage fullPage = nativeRequest("CHAT_HISTORY_RESP", blocked,
+                    Json.toJson(java.util.Map.of("content", "文".repeat(380000))),"lab-page");
+            // Hold the consumer after one synthetic page, then fill only its application queue.
+            queue.send(fullPage);
+            assertTrue(slow.stalled.await(4,TimeUnit.SECONDS));
+            boolean closed = false;
+            try {
+                for (int i=0;i<12;i++) queue.send(fullPage);
+            } catch (java.io.IOException expected) { closed=true; }
+            assertTrue(closed, "slow reader must trip the outbound limit");
+            a.sendChat("GROUP_CHAT",group,"仍可发言","during-stall");
+            JsonObject receipt=payloadOf(a.awaitType("MSG_ACK",5000));
+            assertEquals(receipt.get("msgId"),b.awaitType("GROUP_CHAT",5000).get("msgId"));
+            slow.resume.countDown();
+            try (TestClient recovered = newClient()) {
+                login(recovered,blocked,pass);
+                recovered.sendBusiness("CHAT_HISTORY_REQ",Json.toJson(java.util.Map.of("peerId",group,"group",true)));
+                JsonArray history=payloadOf(recovered.awaitType("CHAT_HISTORY_RESP",5000)).getAsJsonArray("messages");
+                assertEquals(1,history.size());
+                assertTrue(containsMsgId(history,receipt.get("msgId").getAsLong()));
+            }
+        }
+    }
+
+    private static JsonObject payloadOfContent(com.chat.protocol.ChatMessage message) {
+        return com.chat.protocol.Json.parseObject(message.getContentAsString());
+    }
+
+    private static com.chat.protocol.ChatMessage nativeRequest(String type,String peer,String text,String tag) {
+        return com.chat.protocol.ChatMessage.builder().type(com.chat.protocol.MessageType.valueOf(type))
+                .receiverId(peer).clientMsgId(tag).content(text).build();
+    }
+
+    private static com.chat.protocol.ChatMessage next(com.chat.client.ChatClient client,String type) {
+        com.chat.protocol.ChatMessage m = client.receive(5000);
+        assertNotNull(m, "no native response: "+type);
+        assertEquals(type,m.getType().name());
+        return m;
+    }
+
     private static JsonObject payloadOf(JsonObject frame) {
         return Json.parseObject(frame.get("content").getAsString());
     }
@@ -383,12 +584,16 @@ class ChatEndToEndTest {
     private static final class TestClient extends WebSocketClient implements AutoCloseable {
 
         private final LinkedBlockingQueue<JsonObject> queue = new LinkedBlockingQueue<>();
+        private volatile boolean paused;
+        private final java.util.concurrent.CountDownLatch stalled = new java.util.concurrent.CountDownLatch(1);
+        private final java.util.concurrent.CountDownLatch resume = new java.util.concurrent.CountDownLatch(1);
 
         /** 暂存非目标类型的帧，便于后续继续查找而不丢帧。 */
         private final List<JsonObject> buffer = Collections.synchronizedList(new ArrayList<>());
 
         TestClient() throws Exception {
             super(new URI("ws://127.0.0.1:" + PORT));
+            addHeader("Origin", "http://127.0.0.1:" + com.chat.config.ProjectConfig.httpPort());
         }
 
         @Override
@@ -398,6 +603,12 @@ class ChatEndToEndTest {
 
         @Override
         public void onMessage(String message) {
+            if (paused) {
+                stalled.countDown();
+                try { resume.await(7, TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                return;
+            }
             JsonObject frame = Json.parseObject(message);
             if (frame != null) {
                 queue.offer(frame);

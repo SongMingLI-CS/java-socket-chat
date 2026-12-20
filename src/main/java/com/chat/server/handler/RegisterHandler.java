@@ -15,7 +15,6 @@ import com.chat.util.ValidationException;
 import com.chat.util.Validator;
 import com.google.gson.JsonObject;
 
-import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
@@ -23,7 +22,7 @@ import java.util.logging.Logger;
  *
  * <p>标注 {@code @MessageHandler(type = MessageType.REGISTER_REQ)}，负责处理用户注册。
  * 业务链路：客户端发送 {@code REGISTER_REQ}（账号/密码/昵称放入 {@code content} 的 JSON）
- * → 校验参数与账号唯一性 → 密码 SHA-256 哈希后写入 {@code users} 表 → 返回 {@code REGISTER_RESP}。</p>
+ * → 校验参数与账号唯一性 → 密码使用带盐 PBKDF2 后写入 {@code users} 表 → 返回 {@code REGISTER_RESP}。</p>
  *
  * <h2>改造点</h2>
  * <ul>
@@ -62,14 +61,26 @@ public class RegisterHandler implements MessageProcessor {
         try {
             qqId = Validator.requireQqId(Json.readString(request, "qqId", null));
             password = Validator.requirePassword(Json.readString(request, "password", null));
-            nickname = Validator.requireText(Json.readString(request, "nickname", null), "昵称");
-            Validator.requireMaxLength(nickname, Validator.MAX_NICKNAME_LENGTH, "昵称");
+            nickname = Validator.singleLine(Json.readString(request, "nickname", null),
+                    Validator.MAX_NICKNAME_LENGTH, "昵称", true);
         } catch (ValidationException e) {
             Reply.failure(context, MessageType.REGISTER_RESP, null, e.getErrorCode(), e.getMessage());
             return;
         }
 
         // 前置提示性校验：让绝大多数重复注册得到友好文案
+        if (!com.chat.server.AuthBudget.enter(context, qqId, true)) {
+            Reply.failure(context, MessageType.REGISTER_RESP, null, ErrorCode.RATE_LIMITED, null);
+            return;
+        }
+        try {
+            register(context, qqId, nickname, password);
+        } finally {
+            com.chat.server.AuthBudget.leave();
+        }
+    }
+
+    private void register(ChannelContext context, String qqId, String nickname, String password) {
         if (userDao.exists(qqId)) {
             Reply.failure(context, MessageType.REGISTER_RESP, qqId, ErrorCode.CONFLICT, "账号已存在");
             return;
@@ -86,7 +97,7 @@ public class RegisterHandler implements MessageProcessor {
             // 走到这里既可能是并发注册撞了唯一键，也可能是数据库不可用；
             // 二次确认后才能给出准确文案，避免把「已存在」误报为「服务异常」
             boolean nowExists = userDao.exists(qqId);
-            LOGGER.log(Level.FINE, "注册失败 qqId=" + qqId + "，已存在=" + nowExists);
+            LOGGER.fine("注册未完成");
             Reply.failure(context, MessageType.REGISTER_RESP, qqId,
                     nowExists ? ErrorCode.CONFLICT : ErrorCode.SERVICE_UNAVAILABLE,
                     nowExists ? "账号已存在" : "注册失败，请稍后重试");
@@ -97,6 +108,6 @@ public class RegisterHandler implements MessageProcessor {
         payload.addProperty("qqId", qqId);
         payload.addProperty("nickname", nickname);
         Reply.success(context, MessageType.REGISTER_RESP, qqId, payload);
-        LOGGER.info("新用户注册成功: " + qqId);
+        LOGGER.fine("新用户注册成功");
     }
 }

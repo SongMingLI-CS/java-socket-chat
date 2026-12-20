@@ -1,104 +1,117 @@
 package com.chat.dao;
 
+import com.chat.db.Store;
 import com.chat.entity.ChatGroup;
-import com.chat.util.DBUtil;
+import com.chat.entity.User;
+import com.chat.util.*;
+import java.sql.*;
+import java.util.*;
+import static com.chat.db.Store.*;
 
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.SQLException;
-import java.sql.Statement;
-import java.sql.Timestamp;
-import java.time.LocalDateTime;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.logging.Level;
-import java.util.logging.Logger;
+public final class ChatGroupDao {
+    public static final int MAX_INVITES = 50;
 
-/**
- * 群组数据访问对象（ChatGroupDao）。
- *
- * <p>封装 {@code chat_groups} 与 {@code group_members} 两张表。协议里早已声明
- * {@link com.chat.protocol.MessageType#GROUP_CHAT}，但改造前既没有建表也没有处理器，
- * 属于典型的「枚举里有、后端没有」的未完成能力；本类补齐数据链路。</p>
- *
- * @author java-socket-chat
- * @since 1.3.0
- */
-public class ChatGroupDao {
+    public static final class Creation {
+        public final long id;
+        public final boolean created;
+        public final List<String> members;
 
-    private static final Logger LOGGER = Logger.getLogger(ChatGroupDao.class.getName());
-
-    /**
-     * 创建群并把创建者与指定成员写入成员表（同一事务，失败整体回滚）。
-     *
-     * @param name      群名称
-     * @param ownerId   群主 QQ 号
-     * @param memberIds 邀请的成员 QQ 号（可为空，群主会自动加入）
-     * @return 新群号；失败返回 {@code -1}
-     */
-    public long create(String name, String ownerId, List<String> memberIds) {
-        String insertGroup = "INSERT INTO chat_groups (name, owner_id, created_at) VALUES (?, ?, ?)";
-        String insertMember = "INSERT IGNORE INTO group_members (group_id, qq_id, joined_at) VALUES (?, ?, ?)";
-        try (Connection conn = DBUtil.getConnection()) {
-            boolean originalAutoCommit = conn.getAutoCommit();
-            conn.setAutoCommit(false);
-            try {
-                long groupId;
-                try (PreparedStatement ps = conn.prepareStatement(insertGroup, Statement.RETURN_GENERATED_KEYS)) {
-                    ps.setString(1, name);
-                    ps.setString(2, ownerId);
-                    ps.setTimestamp(3, Timestamp.valueOf(LocalDateTime.now()));
-                    ps.executeUpdate();
-                    try (ResultSet keys = ps.getGeneratedKeys()) {
-                        if (!keys.next()) {
-                            conn.rollback();
-                            return -1L;
-                        }
-                        groupId = keys.getLong(1);
-                    }
-                }
-                List<String> members = new ArrayList<>();
-                members.add(ownerId);
-                if (memberIds != null) {
-                    for (String member : memberIds) {
-                        if (member != null && !member.trim().isEmpty() && !members.contains(member)) {
-                            members.add(member);
-                        }
-                    }
-                }
-                try (PreparedStatement ps = conn.prepareStatement(insertMember)) {
-                    Timestamp now = Timestamp.valueOf(LocalDateTime.now());
-                    for (String member : members) {
-                        ps.setLong(1, groupId);
-                        ps.setString(2, member);
-                        ps.setTimestamp(3, now);
-                        ps.addBatch();
-                    }
-                    ps.executeBatch();
-                }
-                conn.commit();
-                return groupId;
-            } catch (SQLException e) {
-                conn.rollback();
-                throw e;
-            } finally {
-                conn.setAutoCommit(originalAutoCommit);
-            }
-        } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "创建群失败: name=" + name, e);
-            return -1L;
+        Creation(long id, boolean created, Collection<String> members) {
+            this.id = id;
+            this.created = created;
+            this.members = List.copyOf(members);
         }
     }
 
-    /**
-     * 判断用户是否为群成员（发送群消息前的<b>权限校验</b>，
-     * 防止向自己未加入的群投递消息）。
-     *
-     * @param groupId 群号
-     * @param qqId    用户 QQ 号
-     * @return 是成员返回 {@code true}
-     */
+    public long create(String name, String owner, List<String> members) {
+        return create(name, owner, members, null).id;
+    }
+
+    public Creation create(String rawName, String owner, List<String> requested, String key) {
+        String name = Validator.singleLine(rawName, Validator.MAX_GROUP_NAME_LENGTH, "群名称", true);
+        if (requested == null || requested.size() > 200 || key != null && key.isBlank()) {
+            throw new ValidationException(ErrorCode.INVALID_REQUEST, "请检查邀请名单与创建编号");
+        }
+        Validator.checkClientMsgId(key);
+        Set<String> ids = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        for (String id : requested) ids.add(Validator.requireQqId(id));
+        ids.remove(owner);
+        if (ids.isEmpty() || ids.size() > MAX_INVITES) {
+            throw new ValidationException(ErrorCode.VALIDATION_FAILED, "请选择 1 到 50 位群成员");
+        }
+        return transaction(c -> {
+            MessageDao.guard(c, "create:" + owner);
+            Set<String> invited = new TreeSet<>();
+            String sql = "SELECT qq_id FROM users WHERE qq_id IN (" +
+                    String.join(",", Collections.nCopies(ids.size(), "?")) + ") ORDER BY qq_id FOR SHARE";
+            try (PreparedStatement p = prepare(c, sql, ids.toArray()); ResultSet r = p.executeQuery()) {
+                while (r.next()) invited.add(r.getString(1));
+            }
+            if (invited.size() != ids.size()) {
+                throw new ValidationException(ErrorCode.VALIDATION_FAILED, "有成员不可用，请更新名单后再试");
+            }
+            String list = String.join(",", invited);
+            invited.add(owner);
+            if (key != null) {
+                try (PreparedStatement p = prepare(c, "SELECT * FROM group_creation WHERE owner_id=? AND request_key=?",
+                        owner, key); ResultSet r = p.executeQuery()) {
+                    if (r.next()) {
+                        if (!r.getString("request_name").equals(name) || !r.getString("invited").equals(list))
+                            throw new ValidationException(ErrorCode.CONFLICT, "建群编号已被使用");
+                        long id = r.getLong("group_id");
+                        MessageDao.requireMember(c, owner, Long.toString(id));
+                        return new Creation(id, false, invited);
+                    }
+                }
+            }
+            update(c, "INSERT INTO chat_groups(name,owner_id) VALUES(?,?)", name, owner);
+            long id = Long.parseLong(scalar(c, "SELECT LAST_INSERT_ID()"));
+            try (PreparedStatement p = prepare(c, "INSERT INTO group_members(group_id,qq_id) VALUES(?,?)")) {
+                for (String member : invited) {
+                    p.setLong(1, id);
+                    p.setString(2, member);
+                    p.addBatch();
+                }
+                p.executeBatch();
+            }
+            if (Integer.parseInt(scalar(c, "SELECT COUNT(*) FROM group_members WHERE group_id=?", id)) != invited.size())
+                throw new SQLException("group membership incomplete");
+            if (key != null) update(c, "INSERT INTO group_creation(owner_id,request_key,group_id,request_name,invited) "
+                    + "VALUES(?,?,?,?,?)", owner, key, id, name, list);
+            return new Creation(id, true, invited);
+        });
+    }
+
+    /** Status queries are scoped to the requesting owner and current membership. */
+    public Long createdGroupId(String me, String key) {
+        return read(c -> {
+            String id = scalar(c, "SELECT gc.group_id FROM group_creation gc "
+                    + "JOIN group_members gm ON gm.qq_id=gc.owner_id AND gm.group_id=gc.group_id "
+                    + "WHERE gc.owner_id=? AND gc.request_key=?", me, key);
+            return id == null ? null : Long.valueOf(id);
+        });
+    }
+
+    public List<User> members(String me, String id) {
+        String group = MessageDao.peer(id, true);
+        return Store.transaction(c -> {
+            MessageDao.requireMember(c, me, group);
+            List<User> items = new ArrayList<>();
+            try (PreparedStatement p = prepare(c, "SELECT u.qq_id,u.nickname,u.avatar_url FROM group_members gm "
+                    + "JOIN users u ON u.qq_id=gm.qq_id WHERE gm.group_id=? ORDER BY gm.joined_at,gm.qq_id",
+                    Long.parseLong(group)); ResultSet r = p.executeQuery()) {
+                while (r.next()) {
+                    User user = new User();
+                    user.setQqId(r.getString(1));
+                    user.setNickname(r.getString(2));
+                    user.setAvatarUrl(r.getString(3));
+                    items.add(user);
+                }
+            }
+            return items;
+        });
+    }
+
     public boolean isMember(long groupId, String qqId) {
         String sql = "SELECT 1 FROM group_members WHERE group_id = ? AND qq_id = ?";
         try (Connection conn = DBUtil.getConnection();
@@ -109,8 +122,7 @@ public class ChatGroupDao {
                 return rs.next();
             }
         } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "校验群成员失败: groupId=" + groupId, e);
-            return false;
+            throw new com.chat.db.Store.Unavailable(e, false);
         }
     }
 
@@ -132,7 +144,7 @@ public class ChatGroupDao {
                 }
             }
         } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "查询群成员失败: groupId=" + groupId, e);
+            throw new com.chat.db.Store.Unavailable(e, false);
         }
         return members;
     }
@@ -168,7 +180,7 @@ public class ChatGroupDao {
                 }
             }
         } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "查询用户群列表失败: " + userId, e);
+            throw new com.chat.db.Store.Unavailable(e, false);
         }
         return groups;
     }
@@ -199,8 +211,7 @@ public class ChatGroupDao {
                 return group;
             }
         } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "查询群失败: groupId=" + groupId, e);
-            return null;
+            throw new com.chat.db.Store.Unavailable(e, false);
         }
     }
 }

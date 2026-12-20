@@ -28,6 +28,10 @@ public class FriendRequest {
 
     /** 申请人 QQ 号。 */
     private String fromId;
+    private String note;
+
+    public String getNote() { return note; }
+    public void setNote(String value) { note = value; }
 
     /** 接收人 QQ 号。 */
     private String toId;

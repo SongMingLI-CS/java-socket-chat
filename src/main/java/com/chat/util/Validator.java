@@ -88,24 +88,46 @@ public final class Validator {
         return value;
     }
 
-    /**
-     * 校验口令强度（仅长度下限，避免过度限制用户）。
-     *
-     * @param password 明文口令
-     * @return 原口令
-     * @throws ValidationException 过短时抛出
-     */
-    public static String requirePassword(String password) {
+    /** Single-line fields have no control codes. Preserve emoji sequences and internal spaces. */
+    public static String singleLine(String value, int limit, String field, boolean required) {
+        if (value == null && !required) return null;
+        String raw = value == null ? "" : value;
+        if (!java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(raw)
+                || raw.codePoints().anyMatch(cp -> Character.isISOControl(cp)
+                || cp == 0x2028 || cp == 0x2029 || cp >= 0x202a && cp <= 0x202e || cp >= 0x2066 && cp <= 0x2069)) {
+            throw new ValidationException(ErrorCode.VALIDATION_FAILED, field + "不能包含换行或控制字符");
+        }
+        if (invisible(raw)) {
+            if (required) throw new ValidationException(ErrorCode.VALIDATION_FAILED, field + "不能为空");
+            return "";
+        }
+        return requireMaxLength(raw.strip(), limit, field);
+    }
+
+    private static boolean invisible(String text) {
+        return text.codePoints().allMatch(cp -> Character.isWhitespace(cp) || Character.isSpaceChar(cp)
+                || Character.getType(cp) == Character.FORMAT);
+    }
+
+    /** A higher registration minimum should not lock existing users out. Never trim passwords. */
+    public static String loginPassword(String password) {
         if (password == null || password.isEmpty()) {
             throw new ValidationException(ErrorCode.VALIDATION_FAILED, "密码不能为空");
         }
+        if (password.length() > 64 || !java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(password)) {
+            throw new ValidationException(ErrorCode.VALIDATION_FAILED, "密码含有无效字符或长度超过 64 位");
+        }
+        return password;
+    }
+
+    public static String requirePassword(String password) {
+        loginPassword(password);
+        if (invisible(password) || password.codePoints().anyMatch(Character::isISOControl)) {
+            throw new ValidationException(ErrorCode.VALIDATION_FAILED, "密码不能全为空白或包含控制字符");
+        }
         int min = com.chat.config.ProjectConfig.passwordMinLength();
         if (password.length() < min) {
-            throw new ValidationException(ErrorCode.VALIDATION_FAILED,
-                    "密码长度不能少于 " + min + " 位");
-        }
-        if (password.length() > 64) {
-            throw new ValidationException(ErrorCode.VALIDATION_FAILED, "密码长度不能超过 64 位");
+            throw new ValidationException(ErrorCode.VALIDATION_FAILED, "密码长度不能少于 " + min + " 位");
         }
         return password;
     }
@@ -128,8 +150,11 @@ public final class Validator {
             }
         }
         String cleaned = sb.toString().trim();
-        if (cleaned.isEmpty()) {
+        if (cleaned.isBlank() || cleaned.codePoints().allMatch(cp -> Character.isSpaceChar(cp) || Character.isWhitespace(cp))) {
             throw new ValidationException(ErrorCode.VALIDATION_FAILED, "消息内容不能为空");
+        }
+        if (!java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(cleaned)) {
+            throw new ValidationException(ErrorCode.VALIDATION_FAILED, "消息含有无效字符");
         }
         return cleaned;
     }
@@ -142,6 +167,10 @@ public final class Validator {
      * @throws ValidationException 超长时抛出
      */
     public static String checkClientMsgId(String clientMsgId) {
+        if (clientMsgId != null && (clientMsgId.isBlank() || clientMsgId.chars().anyMatch(Character::isISOControl)
+                || !java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(clientMsgId))) {
+            throw new ValidationException(ErrorCode.VALIDATION_FAILED, "客户端发送编号格式不正确");
+        }
         return requireMaxLength(clientMsgId, MAX_CLIENT_MSG_ID_LENGTH, "客户端消息 ID");
     }
 

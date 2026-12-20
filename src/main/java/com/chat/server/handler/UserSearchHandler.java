@@ -68,9 +68,11 @@ public class UserSearchHandler implements MessageProcessor {
             return;
         }
         Long limitRaw = Json.readLong(request, "limit", null);
-        int limit = limitRaw == null ? DEFAULT_LIMIT : (int) Math.min(limitRaw, MAX_LIMIT);
+        int limit = limitRaw == null || limitRaw < 1 ? DEFAULT_LIMIT : (int) Math.min(limitRaw, MAX_LIMIT);
+        keyword = com.chat.util.Validator.singleLine(keyword, 50, "搜索内容", true);
 
         List<User> users = userDao.search(keyword.trim(), limit);
+        java.util.Set<String> known = friendDao.knownAmong(me, users);
         JsonArray array = new JsonArray();
         for (User user : users) {
             JsonObject item = new JsonObject();
@@ -79,7 +81,7 @@ public class UserSearchHandler implements MessageProcessor {
             item.addProperty("signature", user.getSignature());
             item.addProperty("avatarUrl", user.getAvatarUrl());
             item.addProperty("isSelf", me.equals(user.getQqId()));
-            item.addProperty("isFriend", friendDao.isFriend(me, user.getQqId()));
+            item.addProperty("isFriend", known.contains(user.getQqId()));
             item.addProperty("online", sessionManager.isOnline(user.getQqId()));
             array.add(item);
         }

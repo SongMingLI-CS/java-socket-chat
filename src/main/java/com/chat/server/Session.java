@@ -29,4 +29,7 @@ public interface Session {
      * 关闭该会话（释放底层连接资源）。
      */
     void close();
+
+    default void replaced() { close(); }
+    default void finish() { close(); }
 }

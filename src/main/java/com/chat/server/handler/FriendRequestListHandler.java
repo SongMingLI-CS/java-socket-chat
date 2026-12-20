@@ -62,6 +62,7 @@ public class FriendRequestListHandler implements MessageProcessor {
         for (FriendRequest request : requests) {
             JsonObject item = new JsonObject();
             item.addProperty("id", request.getId());
+            item.addProperty("note", request.getNote());
             item.addProperty("fromId", request.getFromId());
             item.addProperty("toId", request.getToId());
             item.addProperty("status", request.getStatus());

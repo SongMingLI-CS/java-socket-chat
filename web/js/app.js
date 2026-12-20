@@ -1,1582 +1,1129 @@
-/* ============================================================================
- * app.js —— 浏览器客户端（真实 WebSocket + 真实后端）
- *
- * 本文件替代此前完全缺失的前端逻辑。此前 web/ 目录下只有 index.html 与
- * style.css，页面能打开但<b>一行交互代码都没有</b>：点登录没有任何请求、
- * 聊天框也无法发送消息。现在它与 com.chat.websocket.ChatWebSocketServer 建立
- * 真实长连接，按 MessageType 枚举收发 JSON 文本帧。
- *
- * 架构：
- *   浏览器 (本文件)
- *     ↓ ws://host:18089  JSON 文本帧
- *   ChatWebSocketServer → JsonCodec → MessageRouter → Handler
- *     ↓
- *   DAO → MySQL (users / friends / messages / conv_state / ...)
- *
- * 设计要点：
- *   1. 所有业务数据来自服务端，前端不保存任何"本地假数据"；
- *   2. 乐观渲染：发送时先画本地气泡并用 clientMsgId 占位，
- *      收到 MSG_ACK 后替换为服务端 msgId，失败则标记发送失败；
- *   3. 断线自动重连（指数退避）+ 心跳；重连后主动拉取会话列表与历史，
- *      因此刷新页面或掉线都不会丢消息；
- *   4. 每个异步视图都有 loading / empty / error 三态。
- * ========================================================================== */
-(function () {
-    'use strict';
-
-    /* ======================== 协议常量（与 MessageType 枚举一一对应） ======================== */
-
-    var T = {
-        REGISTER_REQ: 'REGISTER_REQ',
-        REGISTER_RESP: 'REGISTER_RESP',
-        LOGIN_REQ: 'LOGIN_REQ',
-        LOGIN_RESP: 'LOGIN_RESP',
-        PRIVATE_CHAT: 'PRIVATE_CHAT',
-        GROUP_CHAT: 'GROUP_CHAT',
-        STATUS_NOTIFY: 'STATUS_NOTIFY',
-        HEARTBEAT: 'HEARTBEAT',
-        HEARTBEAT_RESP: 'HEARTBEAT_RESP',
-        LOGOUT_REQ: 'LOGOUT_REQ',
-        LOGOUT_RESP: 'LOGOUT_RESP',
-        CHAT_HISTORY_REQ: 'CHAT_HISTORY_REQ',
-        CHAT_HISTORY_RESP: 'CHAT_HISTORY_RESP',
-        MSG_READ_REQ: 'MSG_READ_REQ',
-        MSG_READ_RESP: 'MSG_READ_RESP',
-        MSG_ACK: 'MSG_ACK',
-        CONVERSATION_LIST_REQ: 'CONVERSATION_LIST_REQ',
-        CONVERSATION_LIST_RESP: 'CONVERSATION_LIST_RESP',
-        CONV_UPDATE_REQ: 'CONV_UPDATE_REQ',
-        CONV_UPDATE_RESP: 'CONV_UPDATE_RESP',
-        USER_SEARCH_REQ: 'USER_SEARCH_REQ',
-        USER_SEARCH_RESP: 'USER_SEARCH_RESP',
-        PROFILE_UPDATE_REQ: 'PROFILE_UPDATE_REQ',
-        PROFILE_UPDATE_RESP: 'PROFILE_UPDATE_RESP',
-        FRIEND_ADD_REQ: 'FRIEND_ADD_REQ',
-        FRIEND_ADD_RESP: 'FRIEND_ADD_RESP',
-        FRIEND_REMOVE_REQ: 'FRIEND_REMOVE_REQ',
-        FRIEND_REMOVE_RESP: 'FRIEND_REMOVE_RESP',
-        FRIEND_LIST_REQ: 'FRIEND_LIST_REQ',
-        FRIEND_LIST_RESP: 'FRIEND_LIST_RESP',
-        FRIEND_UPDATE: 'FRIEND_UPDATE',
-        FRIEND_REQ_CREATE: 'FRIEND_REQ_CREATE',
-        FRIEND_REQ_CREATE_RESP: 'FRIEND_REQ_CREATE_RESP',
-        FRIEND_REQ_LIST: 'FRIEND_REQ_LIST',
-        FRIEND_REQ_LIST_RESP: 'FRIEND_REQ_LIST_RESP',
-        FRIEND_REQ_HANDLE: 'FRIEND_REQ_HANDLE',
-        FRIEND_REQ_HANDLE_RESP: 'FRIEND_REQ_HANDLE_RESP',
-        FRIEND_REQ_NOTIFY: 'FRIEND_REQ_NOTIFY',
-        GROUP_CREATE_REQ: 'GROUP_CREATE_REQ',
-        GROUP_CREATE_RESP: 'GROUP_CREATE_RESP',
-        GROUP_LIST_REQ: 'GROUP_LIST_REQ',
-        GROUP_LIST_RESP: 'GROUP_LIST_RESP',
-        ERROR: 'ERROR'
-    };
-
-    /* ======================== 应用状态 ======================== */
-
-    var state = {
-        ws: null,                 // WebSocket 实例
-        connected: false,         // 连接是否就绪
-        loggedIn: false,          // 是否已完成认证
-        me: null,                 // { qqId, nickname, signature, avatarUrl }
-        heartbeatTimer: null,
-        heartbeatInterval: 25,    // 秒，登录后由服务端下发
-        reconnectDelay: 1000,     // 指数退避起点
-        reconnectTimer: null,
-        manualClose: false,
-
-        view: 'chat',             // chat | friends | requests | groups | search
-        conversations: [],        // 会话列表（服务端聚合结果）
-        friends: [],              // 好友列表
-        requests: { received: [], sent: [], pendingCount: 0 },
-        groups: [],               // 我加入的群
-        searchResults: [],        // 最近一次搜索结果
-        onlineMap: {},            // qqId -> 是否在线
-
-        activePeer: null,         // 当前打开的会话 { peerId, peerName, group, pinned }
-        messages: {},             // peerId -> [message]
-        pending: {},              // clientMsgId -> DOM 节点
-        seq: 0                    // clientMsgId 自增序号
-    };
-
-    /* ======================== DOM 快捷访问 ======================== */
-
-    function $(id) {
-        return document.getElementById(id);
-    }
-
-    function el(tag, className, text) {
-        var node = document.createElement(tag);
-        if (className) {
-            node.className = className;
-        }
-        if (text !== undefined && text !== null) {
-            node.textContent = text;
-        }
-        return node;
-    }
-
-    /* ======================== 通用工具 ======================== */
-
-    /**
-     * 生成客户端消息 ID：`用户-时间戳-序号`。
-     * 服务端据此建立唯一索引，重复发送不会产生重复记录。
-     */
-    function newClientMsgId() {
-        state.seq += 1;
-        var user = state.me ? state.me.qqId : 'anon';
-        return user + '-' + Date.now() + '-' + state.seq;
-    }
-
-    /** 头像文字：取昵称首字符。 */
-    function avatarText(name, fallback) {
-        var source = (name && name.trim()) || fallback || '?';
-        return source.trim().charAt(0).toUpperCase();
-    }
-
-    /** 时间戳 → "HH:MM" 或 "M/D HH:MM"。 */
-    function formatTime(ts) {
-        if (!ts) {
-            return '';
-        }
-        var d = new Date(ts);
-        if (isNaN(d.getTime())) {
-            return '';
-        }
-        var now = new Date();
-        var hh = String(d.getHours()).padStart(2, '0');
-        var mm = String(d.getMinutes()).padStart(2, '0');
-        if (d.toDateString() === now.toDateString()) {
-            return hh + ':' + mm;
-        }
-        return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + hh + ':' + mm;
-    }
-
-    /** Toast 轻提示。 */
-    var toastTimer = null;
-    function toast(message, isError) {
-        var node = $('toast');
-        node.textContent = message;
-        node.classList.remove('hidden');
-        node.classList.toggle('toast-error', !!isError);
-        if (toastTimer) {
-            clearTimeout(toastTimer);
-        }
-        toastTimer = setTimeout(function () {
-            node.classList.add('hidden');
-        }, 2600);
-    }
-
-    /** 在指定元素里显示一行提示（用于弹窗内的错误/成功文案）。 */
-    function setMessage(id, text, isError) {
-        var node = $(id);
-        if (!node) {
-            return;
-        }
-        node.textContent = text || '';
-        node.style.color = isError ? '' : '#10b981';
-    }
-
-    /** 列表区域的 loading / empty / error 状态提示。 */
-    function setListStatus(text) {
-        var node = $('list-status');
-        if (!text) {
-            node.classList.add('hidden');
-            node.textContent = '';
-            return;
-        }
-        node.textContent = text;
-        node.classList.remove('hidden');
-    }
-
-    /* ======================== 连接层（WebSocket + 重连 + 心跳） ======================== */
-
-    /**
-     * 计算 WebSocket 地址。
-     * 默认与服务端 chat.server.ws.port 一致（18089）；
-     * 若前端由其它端口/域名托管，可用 `?ws=端口` 指定。
-     */
-    function wsUrl() {
-        var params = new URLSearchParams(window.location.search);
-        var override = params.get('ws');
-        var host = window.location.hostname || '127.0.0.1';
-        var port = override || '18089';
-        var scheme = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
-        return scheme + host + ':' + port;
-    }
-
-    function setConnState(text, cls) {
-        var box = $('conn');
-        box.classList.remove('on', 'off');
-        if (cls) {
-            box.classList.add(cls);
-        }
-        $('conn-text').textContent = text;
-    }
-
-    /** 建立连接（幂等：重复调用会先关闭旧连接）。 */
-    function connect() {
-        if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
-            return;
-        }
-        state.manualClose = false;
-        setConnState('连接中…', null);
-
-        var socket;
-        try {
-            socket = new WebSocket(wsUrl());
-        } catch (e) {
-            setConnState('连接失败', 'off');
-            scheduleReconnect();
-            return;
-        }
-        state.ws = socket;
-
-        socket.onopen = function () {
-            state.connected = true;
-            state.reconnectDelay = 1000;
-            setConnState('已连接', 'on');
-            startHeartbeat();
-            // 有令牌则尝试免密登录；否则回落到登录界面
-            var token = localStorage.getItem('chat.token');
-            if (token && !state.loggedIn) {
-                send(T.LOGIN_REQ, { token: token });
-            }
-        };
-
-        socket.onmessage = function (event) {
-            var frame;
-            try {
-                frame = JSON.parse(event.data);
-            } catch (e) {
-                return;
-            }
-            handleFrame(frame);
-        };
-
-        socket.onclose = function () {
-            state.connected = false;
-            state.loggedIn = false;
-            stopHeartbeat();
-            setConnState('已断开', 'off');
-            if (!state.manualClose) {
-                scheduleReconnect();
-            }
-        };
-
-        socket.onerror = function () {
-            setConnState('连接异常', 'off');
-        };
-    }
-
-    /** 指数退避重连（上限 15 秒），避免服务端故障时被客户端打爆。 */
-    function scheduleReconnect() {
-        if (state.reconnectTimer) {
-            return;
-        }
-        var delay = state.reconnectDelay;
-        state.reconnectDelay = Math.min(state.reconnectDelay * 2, 15000);
-        state.reconnectTimer = setTimeout(function () {
-            state.reconnectTimer = null;
-            connect();
-        }, delay);
-    }
-
-    function startHeartbeat() {
-        stopHeartbeat();
-        var interval = Math.max(5, state.heartbeatInterval) * 1000;
-        state.heartbeatTimer = setInterval(function () {
-            if (state.connected) {
-                send(T.HEARTBEAT, { t: Date.now() });
-            }
-        }, interval);
-    }
-
-    function stopHeartbeat() {
-        if (state.heartbeatTimer) {
-            clearInterval(state.heartbeatTimer);
-            state.heartbeatTimer = null;
-        }
-    }
-
-    /**
-     * 发送一帧消息。
-     *
-     * @param {string} type 消息类型（T 中的常量）
-     * @param {object} fields 业务字段；会与 type 一起组成 ChatMessage JSON
-     * @returns {boolean} 是否成功写出
-     */
-    function send(type, fields) {
-        if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
-            toast('尚未连接到服务器', true);
-            return false;
-        }
-        var frame = {
-            type: type,
-            senderId: state.me ? state.me.qqId : null,
-            receiverId: fields && fields.receiverId ? fields.receiverId : null,
-            timestamp: Date.now(),
-            status: 0,
-            msgId: fields && fields.msgId ? fields.msgId : null,
-            clientMsgId: fields && fields.clientMsgId ? fields.clientMsgId : null,
-            content: null
-        };
-        var payload = {};
-        Object.keys(fields || {}).forEach(function (key) {
-            if (['receiverId', 'msgId', 'clientMsgId'].indexOf(key) === -1) {
-                payload[key] = fields[key];
-            }
-        });
-        frame.content = JSON.stringify(payload);
-        state.ws.send(JSON.stringify(frame));
-        return true;
-    }
-
-    /* ======================== 帧分发 ======================== */
-
-    /** 解析 content（可能是 JSON 字符串，也可能是普通文本）。 */
-    function parsePayload(frame) {
-        if (!frame || frame.content === null || frame.content === undefined) {
-            return {};
-        }
-        if (typeof frame.content === 'object') {
-            return frame.content;
-        }
-        try {
-            var parsed = JSON.parse(frame.content);
-            return (parsed && typeof parsed === 'object') ? parsed : { text: String(frame.content) };
-        } catch (e) {
-            return { text: String(frame.content) };
-        }
-    }
-
-    /**
-     * 服务端帧入口：按 type 分派。
-     *
-     * @param {object} frame 反序列化后的 ChatMessage
-     */
-    function handleFrame(frame) {
-        var type = frame.type;
-        var payload = parsePayload(frame);
-
-        switch (type) {
-            case T.LOGIN_RESP:
-                onLoginResp(payload);
-                break;
-            case T.REGISTER_RESP:
-                onRegisterResp(payload);
-                break;
-            case T.HEARTBEAT_RESP:
-                // 心跳只用于维持链路，无需界面反馈
-                break;
-            case T.LOGOUT_RESP:
-                onLogoutResp(payload);
-                break;
-            case T.CONVERSATION_LIST_RESP:
-                onConversationList(payload);
-                break;
-            case T.FRIEND_LIST_RESP:
-                onFriendList(payload);
-                break;
-            case T.FRIEND_REQ_LIST_RESP:
-                onRequestList(payload);
-                break;
-            case T.FRIEND_ADD_RESP:
-                setMessage('modal-msg', payload.message || (payload.success ? '好友申请已发送' : '操作失败'), !payload.success);
-                if (payload.success) {
-                    toast('好友申请已发送');
-                }
-                break;
-            case T.FRIEND_REQ_NOTIFY:
-                onFriendRequestNotify(payload);
-                break;
-            case T.FRIEND_REQ_HANDLE_RESP:
-                onRequestHandled(payload);
-                break;
-            case T.FRIEND_UPDATE:
-                onFriendUpdate(payload);
-                break;
-            case T.CHAT_HISTORY_RESP:
-                onHistory(payload);
-                break;
-            case T.MSG_ACK:
-                onMsgAck(payload);
-                break;
-            case T.MSG_READ_RESP:
-                onReadResp(payload);
-                break;
-            case T.PRIVATE_CHAT:
-                onIncomingMessage(frame, payload, false);
-                break;
-            case T.GROUP_CHAT:
-                onIncomingMessage(frame, payload, true);
-                break;
-            case T.STATUS_NOTIFY:
-                onStatusNotify(payload);
-                break;
-            case T.USER_SEARCH_RESP:
-                onSearchResp(payload);
-                break;
-            case T.PROFILE_UPDATE_RESP:
-                onProfileResp(payload);
-                break;
-            case T.GROUP_CREATE_RESP:
-                onGroupCreateResp(payload);
-                break;
-            case T.GROUP_LIST_RESP:
-                onGroupList(payload);
-                break;
-            case T.CONV_UPDATE_RESP:
-                if (!payload.success) {
-                    toast(payload.message || '操作失败', true);
-                } else {
-                    refreshConversations();
-                }
-                break;
-            case T.ERROR:
-                onServerError(payload);
-                break;
-            default:
-                // 未知类型不静默：便于发现协议不一致
-                console.warn('未处理的服务端消息类型:', type, payload);
-        }
-    }
-
-    /** 服务端错误帧：统一提示；未认证则回到登录界面。 */
-    function onServerError(payload) {
-        var code = payload.code || 'ERROR';
-        var text = payload.message || '服务器返回错误';
-        if (code === 'UNAUTHENTICATED') {
-            clearSession();
-            showAuth('登录状态已失效，请重新登录');
-            return;
-        }
-        if (code === 'RATE_LIMITED') {
-            toast('操作过于频繁，请稍后再试', true);
-            return;
-        }
-        toast(text, true);
-    }
-
-    /* ======================== 认证流程 ======================== */
-
-    var authMode = 'login';
-
-    function showAuth(message) {
-        $('app').classList.add('hidden');
-        $('auth-screen').classList.remove('hidden');
-        if (message) {
-            setMessage('auth-msg', message, true);
-        }
-    }
-
-    function showApp() {
-        $('auth-screen').classList.add('hidden');
-        $('app').classList.remove('hidden');
-    }
-
-    /** 清空本地会话状态（登出或令牌失效）。 */
-    function clearSession() {
-        state.loggedIn = false;
-        state.me = null;
-        state.conversations = [];
-        state.friends = [];
-        state.groups = [];
-        state.requests = { received: [], sent: [], pendingCount: 0 };
-        state.messages = {};
-        state.pending = {};
-        state.activePeer = null;
-        state.onlineMap = {};
-        localStorage.removeItem('chat.token');
-        $('messages').innerHTML = '';
-        $('list').innerHTML = '';
-        renderChatHeader(null);
-    }
-
-    function switchAuthMode(mode) {
-        authMode = mode;
-        var isLogin = mode === 'login';
-        $('tab-login').classList.toggle('active', isLogin);
-        $('tab-register').classList.toggle('active', !isLogin);
-        $('field-nickname').classList.toggle('hidden', isLogin);
-        $('btn-submit').textContent = isLogin ? '登 录' : '注 册';
-        setMessage('auth-msg', '');
-    }
-
-    /** 登录/注册表单提交。 */
-    function submitAuth(event) {
-        event.preventDefault();
-        var qq = $('in-qq').value.trim();
-        var password = $('in-password').value;
-        var nickname = $('in-nickname').value.trim();
-        if (!qq || !password) {
-            setMessage('auth-msg', '请输入账号与密码', true);
-            return;
-        }
-        if (authMode === 'register') {
-            if (!nickname) {
-                setMessage('auth-msg', '请填写昵称', true);
-                return;
-            }
-            send(T.REGISTER_REQ, { qqId: qq, password: password, nickname: nickname });
-        } else {
-            send(T.LOGIN_REQ, { username: qq, password: password });
-        }
-    }
-
-    function onRegisterResp(payload) {
-        if (payload.success) {
-            setMessage('auth-msg', '注册成功，正在自动登录…');
-            send(T.LOGIN_REQ, { username: $('in-qq').value.trim(), password: $('in-password').value });
-        } else {
-            setMessage('auth-msg', payload.message || '注册失败', true);
-        }
-    }
-
-    function onLoginResp(payload) {
-        if (!payload.success) {
-            setMessage('auth-msg', payload.message || '登录失败', true);
-            return;
-        }
-        state.loggedIn = true;
-        state.me = {
-            qqId: payload.qqId,
-            nickname: payload.nickname || payload.qqId,
-            signature: payload.signature || '',
-            avatarUrl: payload.avatarUrl || ''
-        };
-        if (payload.heartbeatIntervalSeconds) {
-            state.heartbeatInterval = payload.heartbeatIntervalSeconds;
-            startHeartbeat();
-        }
-        // 令牌只在用户勾选「记住我」时持久化，减少本地凭据暴露面
-        if ($('in-remember').checked && payload.token) {
-            localStorage.setItem('chat.token', payload.token);
-        } else {
-            localStorage.removeItem('chat.token');
-        }
-        localStorage.setItem('chat.lastUser', state.me.qqId);
-
-        setMessage('auth-msg', '');
-        showApp();
-        renderMe();
-        // 登录后依次拉取真实数据（全部来自服务端）
-        refreshConversations();
-        refreshFriends();
-        refreshRequests();
-        refreshGroups();
-        toast('欢迎回来，' + state.me.nickname);
-    }
-
-    function renderMe() {
-        if (!state.me) {
-            return;
-        }
-        $('me-avatar').textContent = avatarText(state.me.nickname, state.me.qqId);
-        $('me-name').textContent = state.me.nickname;
-        $('me-qq').textContent = state.me.qqId;
-    }
-
-    /** 主动登出：先通知服务端作废令牌与会话，再清理本地状态。 */
-    function logout() {
-        if (state.loggedIn) {
-            send(T.LOGOUT_REQ, {});
-        } else {
-            clearSession();
-            showAuth();
-        }
-    }
-
-    function onLogoutResp(payload) {
-        clearSession();
-        showAuth(payload.success ? '已安全退出' : null);
-        state.manualClose = true;
-        if (state.ws) {
-            state.ws.close();
-        }
-        setTimeout(connect, 300);
-    }
-
-    /* ======================== 数据拉取 ======================== */
-
-    function refreshConversations() {
-        setListStatus('加载会话…');
-        send(T.CONVERSATION_LIST_REQ, {});
-    }
-
-    function refreshFriends() {
-        send(T.FRIEND_LIST_REQ, {});
-    }
-
-    function refreshRequests() {
-        send(T.FRIEND_REQ_LIST, {});
-    }
-
-    function refreshGroups() {
-        send(T.GROUP_LIST_REQ, {});
-    }
-
-    function doSearch(keyword) {
-        if (!keyword) {
-            state.searchResults = [];
-            state.view = 'chat';
-            renderList();
-            return;
-        }
-        state.view = 'search';
-        setListStatus('搜索中…');
-        send(T.USER_SEARCH_REQ, { keyword: keyword, limit: 30 });
-    }
-
-    /* ======================== 服务端数据回调 ======================== */
-
-    function onConversationList(payload) {
-        state.conversations = payload.conversations || [];
-        // 用会话里的在线标记初始化在线表，随后由 STATUS_NOTIFY 增量更新
-        state.conversations.forEach(function (c) {
-            if (!c.group) {
-                state.onlineMap[c.peerId] = !!c.online;
-            }
-        });
-        setListStatus('');
-        if (state.view === 'chat') {
-            renderList();
-        }
-        renderChatHeader(state.activePeer);
-    }
-
-    function onFriendList(payload) {
-        state.friends = payload.friends || [];
-        state.friends.forEach(function (f) {
-            state.onlineMap[f.qqId] = !!f.online;
-        });
-        updateRequestBadge(payload.pendingRequestCount || 0);
-        if (state.view === 'friends') {
-            renderList();
-        }
-        renderChatHeader(state.activePeer);
-    }
-
-    function onRequestList(payload) {
-        state.requests = {
-            received: payload.received || [],
-            sent: payload.sent || [],
-            pendingCount: payload.pendingCount || 0
-        };
-        updateRequestBadge(state.requests.pendingCount);
-        if (state.view === 'requests') {
-            renderList();
-        }
-    }
-
-    function onGroupList(payload) {
-        state.groups = payload.groups || [];
-        if (state.view === 'groups') {
-            renderList();
-        }
-    }
-
-    function onGroupCreateResp(payload) {
-        if (payload.success) {
-            setMessage('group-msg', '创建成功');
-            toast('群「' + (payload.name || '') + '」创建成功');
-            refreshGroups();
-            refreshConversations();
-            setTimeout(hideModals, 600);
-        } else {
-            setMessage('group-msg', payload.message || '创建失败', true);
-        }
-    }
-
-    function onSearchResp(payload) {
-        state.searchResults = payload.users || [];
-        setListStatus('');
-        renderList();
-    }
-
-    function onProfileResp(payload) {
-        if (payload.success) {
-            state.me.nickname = payload.nickname || state.me.nickname;
-            state.me.signature = payload.signature || '';
-            state.me.avatarUrl = payload.avatarUrl || '';
-            renderMe();
-            setMessage('profile-msg', '已保存');
-            toast('资料已更新');
-            setTimeout(hideModals, 600);
-        } else {
-            setMessage('profile-msg', payload.message || '保存失败', true);
-        }
-    }
-
-    function onRequestHandled(payload) {
-        if (payload.success) {
-            toast(payload.accepted ? '已同意好友申请' : '已拒绝好友申请');
-            refreshRequests();
-            refreshFriends();
-            refreshConversations();
-        } else {
-            toast(payload.message || '操作失败', true);
-        }
-    }
-
-    function onFriendRequestNotify(payload) {
-        var who = payload.fromNickname || payload.fromId || '有人';
-        toast(who + ' 请求添加你为好友');
-        refreshRequests();
-    }
-
-    function onFriendUpdate(payload) {
-        // 好友关系或群关系发生变化：重新拉取真实数据
-        refreshFriends();
-        refreshConversations();
-        refreshRequests();
-        refreshGroups();
-        if (payload && payload.action === 'group-created') {
-            toast('你被加入新群：' + (payload.name || ''));
-        }
-    }
-
-    function onStatusNotify(payload) {
-        if (!payload.qqId) {
-            return;
-        }
-        state.onlineMap[payload.qqId] = !!payload.online;
-        state.friends.forEach(function (f) {
-            if (f.qqId === payload.qqId) {
-                f.online = !!payload.online;
-            }
-        });
-        state.conversations.forEach(function (c) {
-            if (c.peerId === payload.qqId) {
-                c.online = !!payload.online;
-            }
-        });
-        if (state.view === 'chat' || state.view === 'friends') {
-            renderList();
-        }
-        renderChatHeader(state.activePeer);
-    }
-
-    function updateRequestBadge(count) {
-        var badge = $('nav-requests-badge');
-        if (count > 0) {
-            badge.textContent = count > 99 ? '99+' : String(count);
-            badge.classList.remove('hidden');
-        } else {
-            badge.classList.add('hidden');
-        }
-    }
-
-    /* ======================== 列表渲染 ======================== */
-
-    /** 根据当前视图渲染左侧列表（含空态提示）。 */
-    function renderList() {
-        var list = $('list');
-        list.innerHTML = '';
-        if (state.view === 'chat') {
-            renderConversations(list);
-        } else if (state.view === 'friends') {
-            renderFriends(list);
-        } else if (state.view === 'requests') {
-            renderRequests(list);
-        } else if (state.view === 'groups') {
-            renderGroups(list);
-        } else if (state.view === 'search') {
-            renderSearch(list);
-        }
-    }
-
-    /** 空态提示行。 */
-    function emptyRow(text) {
-        var li = el('li', 'empty');
-        li.textContent = text;
-        return li;
-    }
-
-    function renderConversations(list) {
-        updateChatBadge();
-        if (!state.conversations.length) {
-            list.appendChild(emptyRow('还没有任何会话\n用「＋」发起会话，或等好友先来消息'));
-            return;
-        }
-        state.conversations.forEach(function (conv) {
-            var li = el('li', 'item' + (isActive(conv.peerId) ? ' active' : ''));
-            li.appendChild(el('div', 'avatar', avatarText(conv.peerName, conv.peerId)));
-
-            var body = el('div', 'item-body');
-            var top = el('div', 'item-top');
-            top.appendChild(el('div', 'item-name', (conv.pinned ? '📌 ' : '') + (conv.peerName || conv.peerId)));
-            top.appendChild(el('div', 'item-time', formatTime(conv.timestamp)));
-            body.appendChild(top);
-
-            var bottom = el('div', 'item-bottom');
-            var preview = conv.lastContent || '';
-            if (conv.group) {
-                preview = (conv.lastFromMe ? '我: ' : '') + preview;
-            }
-            bottom.appendChild(el('div', 'item-sub', preview));
-            if (conv.unread > 0) {
-                bottom.appendChild(el('span', 'badge', conv.unread > 99 ? '99+' : String(conv.unread)));
-            } else if (!conv.group) {
-                bottom.appendChild(el('span', 'online-dot' + (conv.online ? ' on' : '')));
-            }
-            body.appendChild(bottom);
-            li.appendChild(body);
-
-            li.addEventListener('click', function () {
-                openConversation({
-                    peerId: conv.peerId,
-                    peerName: conv.peerName || conv.peerId,
-                    group: !!conv.group,
-                    pinned: !!conv.pinned
-                });
-            });
-            list.appendChild(li);
-        });
-    }
-
-    function renderFriends(list) {
-        if (!state.friends.length) {
-            list.appendChild(emptyRow('还没有好友\n「＋」可以按 QQ 号发起好友申请'));
-            return;
-        }
-        state.friends.forEach(function (friend) {
-            var li = el('li', 'item' + (isActive(friend.qqId) ? ' active' : ''));
-            li.appendChild(el('div', 'avatar', avatarText(friend.nickname, friend.qqId)));
-
-            var body = el('div', 'item-body');
-            var top = el('div', 'item-top');
-            top.appendChild(el('div', 'item-name', friend.nickname || friend.qqId));
-            top.appendChild(el('div', 'item-time', friend.qqId));
-            body.appendChild(top);
-
-            var bottom = el('div', 'item-bottom');
-            bottom.appendChild(el('div', 'item-sub', friend.signature || ''));
-            if (friend.unread > 0) {
-                bottom.appendChild(el('span', 'badge', String(friend.unread)));
-            }
-            bottom.appendChild(el('span', 'online-dot' + (friend.online ? ' on' : '')));
-            body.appendChild(bottom);
-            li.appendChild(body);
-
-            var del = el('button', 'item-del', '✕');
-            del.title = '删除好友';
-            del.addEventListener('click', function (ev) {
-                ev.stopPropagation();
-                removeFriend(friend.qqId);
-            });
-            li.appendChild(del);
-
-            li.addEventListener('click', function () {
-                openConversation({
-                    peerId: friend.qqId,
-                    peerName: friend.nickname || friend.qqId,
-                    group: false,
-                    pinned: false
-                });
-            });
-            list.appendChild(li);
-        });
-    }
-
-    function renderRequests(list) {
-        var received = state.requests.received || [];
-        var pending = received.filter(function (r) {
-            return r.status === 0;
-        });
-        if (!received.length) {
-            list.appendChild(emptyRow('没有收到任何好友申请'));
-            return;
-        }
-        if (!pending.length) {
-            list.appendChild(emptyRow('暂无待处理的申请'));
-        }
-        received.forEach(function (req) {
-            var li = el('li', 'item request-item');
-            li.appendChild(el('div', 'avatar', avatarText(req.peerNickname, req.peerId)));
-
-            var body = el('div', 'item-body');
-            var top = el('div', 'item-top');
-            top.appendChild(el('div', 'item-name', req.peerNickname || req.peerId));
-            top.appendChild(el('div', 'item-time',
-                formatTime(req.createdAt ? Date.parse(req.createdAt) : null)));
-            body.appendChild(top);
-
-            var bottom = el('div', 'item-bottom');
-            bottom.appendChild(el('div', 'item-sub', req.peerId));
-            body.appendChild(bottom);
-            li.appendChild(body);
-
-            if (req.status === 0) {
-                var actions = el('div', 'req-actions');
-                var ok = el('button', 'req-btn req-ok', '同意');
-                ok.addEventListener('click', function (ev) {
-                    ev.stopPropagation();
-                    send(T.FRIEND_REQ_HANDLE, { requestId: req.id, accept: true });
-                });
-                var no = el('button', 'req-btn req-no', '拒绝');
-                no.addEventListener('click', function (ev) {
-                    ev.stopPropagation();
-                    send(T.FRIEND_REQ_HANDLE, { requestId: req.id, accept: false });
-                });
-                actions.appendChild(ok);
-                actions.appendChild(no);
-                li.appendChild(actions);
-            } else {
-                li.appendChild(el('div', 'req-status', req.statusText || ''));
-            }
-            list.appendChild(li);
-        });
-    }
-
-    function renderGroups(list) {
-        // 顶部提供「创建群聊」入口（群视图本身没有独立工具栏）
-        var createRow = el('li', 'item create-item');
-        createRow.appendChild(el('div', 'avatar', '＋'));
-        var createBody = el('div', 'item-body');
-        createBody.appendChild(el('div', 'item-name', '创建群聊'));
-        createBody.appendChild(el('div', 'item-sub', '邀请好友一起聊'));
-        createRow.appendChild(createBody);
-        createRow.addEventListener('click', function () {
-            $('g-name').value = '';
-            $('g-members').value = '';
-            showModal('modal-group');
-        });
-        list.appendChild(createRow);
-
-        if (!state.groups.length) {
-            list.appendChild(emptyRow('还没有加入任何群'));
-            return;
-        }
-        state.groups.forEach(function (group) {
-            var li = el('li', 'item' + (isActive(String(group.groupId)) ? ' active' : ''));
-            li.appendChild(el('div', 'avatar', avatarText(group.name, String(group.groupId))));
-
-            var body = el('div', 'item-body');
-            var top = el('div', 'item-top');
-            top.appendChild(el('div', 'item-name', group.name));
-            top.appendChild(el('div', 'item-time', group.isOwner ? '群主' : '成员'));
-            body.appendChild(top);
-            body.appendChild(el('div', 'item-sub', group.memberCount + ' 位成员 · ' + group.groupId));
-            li.appendChild(body);
-
-            li.addEventListener('click', function () {
-                openConversation({
-                    peerId: String(group.groupId),
-                    peerName: group.name,
-                    group: true,
-                    pinned: false
-                });
-            });
-            list.appendChild(li);
-        });
-    }
-
-    function renderSearch(list) {
-        if (!state.searchResults.length) {
-            list.appendChild(emptyRow('没有找到匹配的用户'));
-            return;
-        }
-        state.searchResults.forEach(function (user) {
-            var li = el('li', 'item');
-            li.appendChild(el('div', 'avatar', avatarText(user.nickname, user.qqId)));
-
-            var body = el('div', 'item-body');
-            var top = el('div', 'item-top');
-            top.appendChild(el('div', 'item-name', user.nickname || user.qqId));
-            top.appendChild(el('div', 'item-time', user.qqId));
-            body.appendChild(top);
-            var bottom = el('div', 'item-bottom');
-            bottom.appendChild(el('div', 'item-sub', user.signature || ''));
-            bottom.appendChild(el('span', 'online-dot' + (user.online ? ' on' : '')));
-            body.appendChild(bottom);
-            li.appendChild(body);
-
-            if (!user.isSelf) {
-                var action = el('button', 'req-btn', user.isFriend ? '发消息' : '加好友');
-                action.addEventListener('click', function (ev) {
-                    ev.stopPropagation();
-                    if (user.isFriend) {
-                        openConversation({
-                            peerId: user.qqId,
-                            peerName: user.nickname || user.qqId,
-                            group: false,
-                            pinned: false
-                        });
-                    } else {
-                        send(T.FRIEND_ADD_REQ, { qqId: user.qqId, message: '你好，我想加你为好友' });
-                    }
-                });
-                li.appendChild(action);
-            }
-            list.appendChild(li);
-        });
-    }
-
-    function isActive(peerId) {
-        return !!state.activePeer && state.activePeer.peerId === peerId;
-    }
-
-    /** 左侧导航「会话」角标 = 各会话未读数之和。 */
-    function updateChatBadge() {
-        var total = state.conversations.reduce(function (sum, c) {
-            return sum + (c.unread || 0);
-        }, 0);
-        var badge = $('nav-chat-badge');
-        if (total > 0) {
-            badge.textContent = total > 99 ? '99+' : String(total);
-            badge.classList.remove('hidden');
-        } else {
-            badge.classList.add('hidden');
-        }
-    }
-
-    /* ======================== 会话与消息 ======================== */
-
-    /**
-     * 打开一个会话：切换标题、拉取历史、上报已读。
-     * 历史从服务端按游标分页获取，因此刷新页面后内容依然完整。
-     */
-    function openConversation(peer) {
-        var peerId = String(peer.peerId);
-        state.activePeer = {
-            peerId: peerId,
-            peerName: peer.peerName || peerId,
-            group: !!peer.group,
-            pinned: !!peer.pinned
-        };
-        // 会话切换后清除该会话的未读角标（等待服务端确认后再刷新列表）
-        state.conversations.forEach(function (c) {
-            if (c.peerId === peerId) {
-                c.unread = 0;
-            }
-        });
-        renderList();
-        renderChatHeader(state.activePeer);
-        loadHistory(peerId, null);
-    }
-
-    function renderChatHeader(peer) {
-        var pinBtn = $('btn-pin');
-        var clearBtn = $('btn-clear-chat');
-        if (!peer) {
-            $('peer-avatar').textContent = '?';
-            $('peer-name').textContent = '选择一个会话';
-            $('peer-sub').textContent = '';
-            pinBtn.classList.add('hidden');
-            clearBtn.classList.add('hidden');
-            return;
-        }
-        $('peer-avatar').textContent = avatarText(peer.peerName, peer.peerId);
-        $('peer-name').textContent = peer.peerName;
-        var online = state.onlineMap[peer.peerId];
-        $('peer-sub').textContent = peer.group
-            ? ('群聊 · ' + peer.peerId)
-            : (online === true ? '在线' : (online === false ? '离线' : ''));
-        pinBtn.classList.remove('hidden');
-        pinBtn.textContent = peer.pinned ? '📍' : '📌';
-        clearBtn.classList.remove('hidden');
-    }
-
-    /**
-     * 拉取历史消息。
-     *
-     * @param {string} peerId 对端 / 群号
-     * @param {number|null} beforeMsgId 游标；null 表示最新一页
-     */
-    function loadHistory(peerId, beforeMsgId) {
-        if (beforeMsgId === null || beforeMsgId === undefined) {
-            setListStatus('');
-            $('messages').innerHTML = '<div class="empty-tip">加载聊天记录…</div>';
-        }
-        send(T.CHAT_HISTORY_REQ, {
-            peerId: peerId,
-            beforeMsgId: beforeMsgId,
-            limit: 30,
-            group: !!(state.activePeer && state.activePeer.group)
-        });
-    }
-
-    function onHistory(payload) {
-        var peerId = String(payload.peerId);
-        var incoming = payload.messages || [];
-        var isActivePeer = state.activePeer && state.activePeer.peerId === peerId;
-
-        var existing = state.messages[peerId] || [];
-        var seen = {};
-        existing.forEach(function (m) {
-            seen[m.msgId] = true;
-        });
-        var merged = incoming.filter(function (m) {
-            return !seen[m.msgId];
-        }).concat(existing);
-        merged.sort(function (a, b) {
-            return (a.msgId || 0) - (b.msgId || 0);
-        });
-        state.messages[peerId] = merged;
-
-        if (!isActivePeer) {
-            return;
-        }
-        renderMessages(peerId);
-        // 打开会话即视为已读：上报位点，让服务端更新未读状态
-        var last = merged.length ? merged[merged.length - 1].msgId : null;
-        if (last) {
-            send(T.MSG_READ_REQ, { peerId: peerId, lastMsgId: last });
-        }
-        refreshConversations();
-    }
-
-    /** 整体重绘消息区（保证顺序与"加载更早"按钮一致）。 */
-    function renderMessages(peerId) {
-        var box = $('messages');
-        box.innerHTML = '';
-        var list = state.messages[peerId] || [];
-        if (!list.length) {
-            var tip = el('div', 'empty-tip');
-            tip.textContent = '还没有聊天记录，打个招呼吧 👋';
-            box.appendChild(tip);
-            return;
-        }
-        var more = el('button', 'load-more', '↑ 加载更早的消息');
-        more.addEventListener('click', function () {
-            var first = list[0];
-            if (first) {
-                loadHistory(peerId, first.msgId);
-            }
-        });
-        box.appendChild(more);
-
-        list.forEach(function (msg) {
-            box.appendChild(buildMessageNode(peerId, msg));
-        });
-        scrollToBottom();
-    }
-
-    /**
-     * 构造一条消息气泡。
-     *
-     * @param {string} peerId 会话对象
-     * @param {object} msg 消息（含 pending / failed 等本地态）
-     * @returns {HTMLElement}
-     */
-    function buildMessageNode(peerId, msg) {
-        var mine = state.me && msg.fromId === state.me.qqId;
-        var wrap = el('div', 'msg ' + (mine ? 'msg-mine' : 'msg-theirs'));
-        wrap.dataset.clientMsgId = msg.clientMsgId || '';
-        wrap.dataset.msgId = msg.msgId || '';
-
-        wrap.appendChild(el('div', 'bubble', msg.content));
-
-        var meta = el('div', 'msg-meta');
-        if (msg.pending) {
-            meta.textContent = '发送中…';
-        } else if (msg.failed) {
-            meta.textContent = '⚠ 发送失败';
-            wrap.classList.add('msg-failed');
-            var retry = el('button', 'retry-btn', '重试');
-            retry.addEventListener('click', function () {
-                resendMessage(peerId, msg);
-            });
-            wrap.appendChild(retry);
-        } else {
-            meta.textContent = formatTime(msg.timestamp);
-        }
-        wrap.appendChild(meta);
-        return wrap;
-    }
-
-    function scrollToBottom() {
-        var box = $('messages');
-        box.scrollTop = box.scrollHeight;
-    }
-
-    /** 发送当前输入框中的消息（乐观渲染 → 等待 MSG_ACK 确认）。 */
-    function sendCurrentMessage() {
-        var input = $('input');
-        var text = (input.value || '').trim();
-        if (!text) {
-            return;
-        }
-        if (!state.activePeer) {
-            toast('请先选择一个会话', true);
-            return;
-        }
-        if (text.length > 4000) {
-            toast('消息过长（最多 4000 字）', true);
-            return;
-        }
-        var peer = state.activePeer;
-        var clientMsgId = newClientMsgId();
-        var optimistic = {
-            msgId: null,
-            fromId: state.me.qqId,
-            toId: peer.peerId,
-            content: text,
-            timestamp: Date.now(),
-            clientMsgId: clientMsgId,
-            pending: true,
-            group: peer.group
-        };
-        var bucket = state.messages[peer.peerId] || [];
-        bucket.push(optimistic);
-        state.messages[peer.peerId] = bucket;
-        renderMessages(peer.peerId);
-
-        var sent = peer.group
-            ? send(T.GROUP_CHAT, { receiverId: peer.peerId, content: text, clientMsgId: clientMsgId })
-            : send(T.PRIVATE_CHAT, { receiverId: peer.peerId, content: text, clientMsgId: clientMsgId });
-
-        if (!sent) {
-            optimistic.pending = false;
-            optimistic.failed = true;
-            renderMessages(peer.peerId);
-            return;
-        }
-        input.value = '';
-        autoGrow(input);
-        updateSendButton();
-    }
-
-    /** 重发失败消息（沿用原 clientMsgId，服务端幂等去重不会产生重复记录）。 */
-    function resendMessage(peerId, msg) {
-        msg.failed = false;
-        msg.pending = true;
-        renderMessages(peerId);
-        var peer = state.activePeer;
-        var sent = peer && peer.group
-            ? send(T.GROUP_CHAT, { receiverId: peerId, content: msg.content, clientMsgId: msg.clientMsgId })
-            : send(T.PRIVATE_CHAT, { receiverId: peerId, content: msg.content, clientMsgId: msg.clientMsgId });
-        if (!sent) {
-            msg.pending = false;
-            msg.failed = true;
-            renderMessages(peerId);
-        }
-    }
-
-    /** 发送回执：把乐观气泡替换为服务端确认过的消息。 */
-    function onMsgAck(payload) {
-        var clientMsgId = payload.clientMsgId;
-        if (!clientMsgId) {
-            return;
-        }
-        var peerIds = Object.keys(state.messages);
-        for (var p = 0; p < peerIds.length; p++) {
-            var peerId = peerIds[p];
-            var list = state.messages[peerId];
-            for (var i = 0; i < list.length; i++) {
-                if (list[i].clientMsgId === clientMsgId) {
-                    list[i].msgId = payload.msgId;
-                    list[i].timestamp = payload.timestamp || list[i].timestamp;
-                    list[i].pending = false;
-                    list[i].failed = false;
-                    if (state.activePeer && state.activePeer.peerId === peerId) {
-                        renderMessages(peerId);
-                    }
-                    return;
-                }
-            }
-        }
-    }
-
-    /** 收到别人发来的消息（私聊或群聊）。 */
-    function onIncomingMessage(frame, payload, isGroup) {
-        var peerId = isGroup ? String(frame.receiverId) : String(frame.senderId);
-        // 聊天正文在 content 里；服务端对纯文本会原样透传（非 JSON）
-        var text = (typeof frame.content === 'string' && frame.content) ? frame.content : (payload.text || '');
-        var msg = {
-            msgId: frame.msgId || null,
-            fromId: frame.senderId,
-            toId: frame.receiverId,
-            content: text,
-            timestamp: frame.timestamp || Date.now(),
-            clientMsgId: frame.clientMsgId || null,
-            group: !!isGroup
-        };
-        var bucket = state.messages[peerId] || [];
-        var duplicated = msg.msgId && bucket.some(function (m) {
-            return m.msgId === msg.msgId;
-        });
-        if (duplicated) {
-            // 历史拉取已包含该条，避免重复渲染
-            return;
-        }
-        bucket.push(msg);
-        bucket.sort(function (a, b) {
-            return (a.msgId || Number.MAX_SAFE_INTEGER) - (b.msgId || Number.MAX_SAFE_INTEGER);
-        });
-        state.messages[peerId] = bucket;
-
-        if (state.activePeer && state.activePeer.peerId === peerId) {
-            renderMessages(peerId);
-            if (msg.msgId) {
-                send(T.MSG_READ_REQ, { peerId: peerId, lastMsgId: msg.msgId });
-            }
-        } else {
-            toast('新消息：' + text.substring(0, 24));
-        }
-        refreshConversations();
-    }
-
-    /** 已读位点确认后归零本地未读角标。 */
-    function onReadResp(payload) {
-        if (!payload.success) {
-            return;
-        }
-        state.conversations.forEach(function (c) {
-            if (c.peerId === payload.peerId) {
-                c.unread = 0;
-            }
-        });
-        updateChatBadge();
-    }
-
-    /* ======================== 好友与群操作 ======================== */
-
-    function removeFriend(qqId) {
-        if (!window.confirm('确定删除好友 ' + qqId + ' 吗？')) {
-            return;
-        }
-        send(T.FRIEND_REMOVE_REQ, { qqId: qqId });
-    }
-
-    function applyConversationAction(action) {
-        if (!state.activePeer) {
-            return;
-        }
-        send(T.CONV_UPDATE_REQ, { peerId: state.activePeer.peerId, action: action });
-        if (action === 'hide') {
-            state.activePeer = null;
-            $('messages').innerHTML = '';
-            renderChatHeader(null);
-        }
-    }
-
-    /* ======================== 弹窗与视图切换 ======================== */
-
-    var modalAction = 'add';
-
-    function showModal(id) {
-        hideModals();
-        $(id).classList.remove('hidden');
-    }
-
-    function hideModals() {
-        ['modal', 'modal-profile', 'modal-group'].forEach(function (id) {
-            $(id).classList.add('hidden');
-        });
-        setMessage('modal-msg', '');
-        setMessage('profile-msg', '');
-        setMessage('group-msg', '');
-    }
-
-    function submitModal() {
-        var qqId = $('modal-input').value.trim();
-        if (!qqId) {
-            setMessage('modal-msg', '请输入对方 QQ 号', true);
-            return;
-        }
-        if (modalAction === 'add') {
-            send(T.FRIEND_ADD_REQ, { qqId: qqId, message: '你好，我想加你为好友' });
-        } else {
-            // 发起会话：直接打开会话并拉取历史（不要求先成为好友）
-            hideModals();
-            openConversation({ peerId: qqId, peerName: qqId, group: false, pinned: false });
-        }
-    }
-
-    function switchView(view) {
-        state.view = view;
-        ['nav-chat', 'nav-friends', 'nav-requests', 'nav-groups'].forEach(function (id) {
-            $(id).classList.remove('active');
-        });
-        if (view === 'chat') {
-            $('nav-chat').classList.add('active');
-            refreshConversations();
-        } else if (view === 'friends') {
-            $('nav-friends').classList.add('active');
-            refreshFriends();
-        } else if (view === 'requests') {
-            $('nav-requests').classList.add('active');
-            refreshRequests();
-        } else if (view === 'groups') {
-            $('nav-groups').classList.add('active');
-            refreshGroups();
-        }
-        renderList();
-    }
-
-    function autoGrow(textarea) {
-        textarea.style.height = 'auto';
-        textarea.style.height = Math.min(textarea.scrollHeight, 140) + 'px';
-    }
-
-    function updateSendButton() {
-        var text = ($('input').value || '').trim();
-        $('btn-send').disabled = !text || !state.activePeer;
-    }
-
-    /* ======================== 事件绑定 ======================== */
-
-    function bindEvents() {
-        $('tab-login').addEventListener('click', function () {
-            switchAuthMode('login');
-        });
-        $('tab-register').addEventListener('click', function () {
-            switchAuthMode('register');
-        });
-        $('auth-form').addEventListener('submit', submitAuth);
-
-        $('btn-logout').addEventListener('click', logout);
-
-        $('btn-profile').addEventListener('click', function () {
-            if (!state.me) {
-                return;
-            }
-            $('p-nickname').value = state.me.nickname || '';
-            $('p-signature').value = state.me.signature || '';
-            $('p-avatar').value = state.me.avatarUrl || '';
-            showModal('modal-profile');
-        });
-        $('p-close').addEventListener('click', hideModals);
-        $('profile-form').addEventListener('submit', function (event) {
-            event.preventDefault();
-            var nickname = $('p-nickname').value.trim();
-            var signature = $('p-signature').value;
-            var avatar = $('p-avatar').value.trim();
-            if (!nickname) {
-                setMessage('profile-msg', '昵称不能为空', true);
-                return;
-            }
-            send(T.PROFILE_UPDATE_REQ, {
-                nickname: nickname,
-                signature: signature,
-                avatarUrl: avatar
-            });
-        });
-
-        $('btn-add').addEventListener('click', function () {
-            modalAction = 'add';
-            $('m-add').classList.add('active');
-            $('m-chat').classList.remove('active');
-            $('modal-title').textContent = '添加好友';
-            $('modal-input').value = '';
-            showModal('modal');
-        });
-        $('m-add').addEventListener('click', function () {
-            modalAction = 'add';
-            $('m-add').classList.add('active');
-            $('m-chat').classList.remove('active');
-            $('modal-title').textContent = '添加好友';
-        });
-        $('m-chat').addEventListener('click', function () {
-            modalAction = 'chat';
-            $('m-chat').classList.add('active');
-            $('m-add').classList.remove('active');
-            $('modal-title').textContent = '发起会话';
-        });
-        $('modal-close').addEventListener('click', hideModals);
-        $('modal-form').addEventListener('submit', function (event) {
-            event.preventDefault();
-            submitModal();
-        });
-
-        $('g-close').addEventListener('click', hideModals);
-        $('group-form').addEventListener('submit', function (event) {
-            event.preventDefault();
-            var name = $('g-name').value.trim();
-            if (!name) {
-                setMessage('group-msg', '请填写群名称', true);
-                return;
-            }
-            var members = ($('g-members').value || '')
-                .split(',')
-                .map(function (s) { return s.trim(); })
-                .filter(function (s) { return s.length > 0; });
-            send(T.GROUP_CREATE_REQ, { name: name, members: members });
-        });
-
-        $('nav-chat').addEventListener('click', function () { switchView('chat'); });
-        $('nav-friends').addEventListener('click', function () { switchView('friends'); });
-        $('nav-requests').addEventListener('click', function () { switchView('requests'); });
-        $('nav-groups').addEventListener('click', function () { switchView('groups'); });
-
-        $('search').addEventListener('keydown', function (event) {
-            if (event.key === 'Enter') {
-                event.preventDefault();
-                doSearch($('search').value.trim());
-            } else if (event.key === 'Escape') {
-                $('search').value = '';
-                switchView('chat');
-            }
-        });
-
-        var input = $('input');
-        input.addEventListener('input', function () {
-            autoGrow(input);
-            updateSendButton();
-        });
-        input.addEventListener('keydown', function (event) {
-            if (event.key === 'Enter' && !event.shiftKey) {
-                event.preventDefault();
-                sendCurrentMessage();
-            }
-        });
-        $('btn-send').addEventListener('click', sendCurrentMessage);
-
-        $('btn-pin').addEventListener('click', function () {
-            if (!state.activePeer) {
-                return;
-            }
-            var next = !state.activePeer.pinned;
-            applyConversationAction(next ? 'pin' : 'unpin');
-            state.activePeer.pinned = next;
-            renderChatHeader(state.activePeer);
-        });
-        $('btn-clear-chat').addEventListener('click', function () {
-            if (!state.activePeer) {
-                return;
-            }
-            if (!window.confirm('删除该会话？仅从你的列表中移除，不影响对方的聊天记录。')) {
-                return;
-            }
-            applyConversationAction('hide');
-        });
-
-        // 弹窗遮罩点击与 Esc 关闭
-        ['modal', 'modal-profile', 'modal-group'].forEach(function (id) {
-            $(id).addEventListener('click', function (event) {
-                if (event.target === $(id)) {
-                    hideModals();
-                }
-            });
-        });
-        document.addEventListener('keydown', function (event) {
-            if (event.key === 'Escape') {
-                hideModals();
-            }
-        });
-    }
-
-    /* ======================== 启动 ======================== */
-
-    function init() {
-        bindEvents();
-        hideModals();
-        renderChatHeader(null);
-        updateSendButton();
-
-        var lastUser = localStorage.getItem('chat.lastUser');
-        if (lastUser) {
-            $('in-qq').value = lastUser;
-        }
-        // 有令牌时连接成功后会自动免密登录；没有则停在登录界面
-        connect();
-    }
-
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', init);
+import { Wire, Timeline, keyFor, pendingKeys, confirmedReceipt, sameRoom } from './model.js';
+import { el, button, icon, iconButton, avatar, time } from './view.js';
+import { installPanels } from './panels.js';
+
+const $ = id => document.getElementById(id);
+const saved = {
+  get(key) { try { return localStorage.getItem('qingyu.' + key); } catch { return null; } },
+  set(key, value) {
+    try {
+      if (value == null) localStorage.removeItem('qingyu.' + key);
+      else localStorage.setItem('qingyu.' + key, value);
+      return true;
+    } catch { return false; }
+  }
+};
+for (const b of document.querySelectorAll('[data-icon]')) {
+  b.prepend(icon(b.dataset.icon));
+  if (b.title) b.setAttribute('aria-label',b.title);
+}
+let toastTimer;
+function toast(message) {
+  $('toast').textContent = message;
+  $('toast').hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $('toast').hidden = true; },3400);
+}
+function theme(dark) {
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  $('mode').replaceChildren(icon(dark ? 'sun' : 'moon'));
+  $('mode').title = dark ? '浅色模式' : '深色模式';
+  $('mode').setAttribute('aria-label',$('mode').title);
+}
+theme(saved.get('theme') === 'dark');
+$('mode').onclick = () => {
+  const dark = document.documentElement.dataset.theme !== 'dark';
+  saved.set('theme',dark ? 'dark':'light');
+  theme(dark);
+};
+
+const fresh = () => ({
+  me:null, friends:[], groups:[], conversations:[], hidden:[], received:[], sent:[],
+  rooms:new Map(), room:null, panel:'chats', unreadOnly:false, ready:false, requests:0,
+  unverified:new Set(), checking:false, creation:null, pendingRefresh:new Set(), failed:new Set(), busy:false, refreshTimer:0, mutation:0, membership:0, selection:0,
+  enter:saved.get('send') !== 'ctrl', offscreen:0, loaded:false
+});
+let state = fresh();
+let registering = false, loggingOut = false, heartbeat, retry, attempts = 0, authEpoch = 0;
+const wire = new Wire(pushed, disconnected);
+const panels = installPanels({$, state:()=>state, api, toast, openRoom, renderList, refresh,
+  logout, changePreference, checkReceipts, saveReceiptKeys, verifyGroup, rememberGroup, saved, loadOlder, renderThread, markRead, reconnect, nearBottom, bottom, roomError});
+function api(...args) {
+  if (!state.ready) return Promise.reject(Error('请先恢复连接'));
+  return wire.request(...args);
+}
+function block(error) { return ['UNKNOWN','SERVICE_UNAVAILABLE','INTERNAL_ERROR'].includes(error.code); }
+function clearAccount() {
+  clearInterval(heartbeat);
+  clearTimeout(retry);
+  clearTimeout(state.refreshTimer);
+  for (const room of state.rooms.values()) {
+    room.aborted = true;
+    clearTimeout(room.syncTimer);
+    clearTimeout(room.readTimer);
+  }
+  panels.close();
+  state = fresh();
+  $('log').scrollTop = 0;
+  for (const id of ['messages','self','list','title','quoteBar']) $(id).replaceChildren();
+  $('editor').value = $('filter').value = $('password').value = '';
+  $('app').classList.remove('inRoom');
+  $('toast').hidden = true;
+  $('toast').textContent = '';
+  $('pendingNotice').hidden = $('jump').hidden = $('unseen').hidden = $('refreshWarning').hidden = true;
+  $('app').hidden = $('room').hidden = true;
+  $('welcome').hidden = $('idle').hidden = false;
+  document.title = '轻语 · 聊天';
+}
+function authMode(create) {
+  registering = create;
+  $('authTitle').textContent = create ? '创建账号' : '欢迎回来';
+  $('authIntro').textContent = create ? '用一个新账号，和朋友保持联系' : '登录轻语，继续上次的对话';
+  $('nickField').hidden = !create;
+  $('nickname').required = create;
+  $('rememberRow').hidden = create;
+  $('password').autocomplete = create ? 'new-password' : 'current-password';
+  $('enter').textContent = create ? '注册' : '登录';
+  $('signup').textContent = create ? '已有账号，去登录' : '注册新账号';
+  $('password').type = 'password';
+  $('eye').replaceChildren(icon('eye'));
+  $('eye').title = '显示密码';
+  $('eye').setAttribute('aria-label','显示密码');
+  $('authNotice').textContent = '';
+}
+$('signup').onclick = () => authMode(!registering);
+$('eye').onclick = () => {
+  const reveal = $('password').type === 'password';
+  $('password').type = reveal ? 'text' : 'password';
+  $('eye').replaceChildren(icon(reveal ? 'hide' : 'eye'));
+  $('eye').title = reveal ? '隐藏密码' : '显示密码';
+  $('eye').setAttribute('aria-label',$('eye').title);
+};
+$('auth').onsubmit = event => {
+  event.preventDefault();
+  const account = $('account').value.trim();
+  const password = $('password').value;
+  authenticate(registering ? {qqId:account,password,nickname:$('nickname').value.trim()} :
+    {username:account,password,rememberRequested:$('remember').checked});
+};
+async function authenticate(request) {
+  clearTimeout(retry);
+  const epoch = ++authEpoch;
+  const resume = !!request.token;
+  if (resume && state.ready) return;
+  $('enter').disabled = $('signup').disabled = true;
+  $('authNotice').textContent = resume ? '正在恢复登录…' : '';
+  try {
+    await wire.connect();
+    if (authEpoch !== epoch) return;
+    if (request.qqId) {
+      await wire.request('REGISTER_REQ',request);
+      if (epoch !== authEpoch) return;
+      authMode(false);
+      $('password').value = '';
+      $('authNotice').textContent = '注册成功，请输入密码登录';
+      $('password').focus();
+      return;
+    }
+    const user = await wire.request('LOGIN_REQ',request);
+    if (epoch !== authEpoch) return;
+    if (state.me && state.me.qqId !== user.qqId) clearAccount();
+    const {qqId,nickname,signature,avatarUrl} = user;
+    state.me = {qqId,nickname,signature,avatarUrl};
+    restoreReceiptKeys();
+    state.ready = true;
+    attempts = 0;
+    saved.set('last',qqId);
+    state.credential = user.resumeAvailable ? user.token : null;
+    const stored = saved.set('resume',state.credential);
+    if ((user.rememberRequested && !user.resumeAvailable) || !stored) toast('已登录，本次无法保留登录状态');
+    $('password').value = $('authNotice').textContent = '';
+    $('welcome').hidden = true;
+    $('app').hidden = false;
+    $('self').replaceChildren(avatar(state.me,'me'));
+    network();
+    renderList();
+    clearInterval(heartbeat);
+    heartbeat = setInterval(async () => {
+      if (!state.ready || epoch !== authEpoch) return;
+      try {
+        const pong = await api('HEARTBEAT');
+        if (epoch === authEpoch && !pong.online) throw Error();
+        if (epoch === authEpoch) refresh('conversations','groups',...state.failed);
+      } catch {
+        if (epoch === authEpoch) { wire.close(); disconnected(1006); }
+      }
+    }, Math.max(5,user.heartbeatIntervalSeconds || 25)*1000);
+    await refreshNow(['friends','groups','conversations','requests']);
+    if (epoch !== authEpoch || !state.ready) return;
+    checkReceipts();
+    if (state.room) openRoom(state.room.id,state.room.group);
+  } catch (error) {
+    if (epoch !== authEpoch) return;
+    wire.close();
+    if (resume && (block(error) || error.code === 'RATE_LIMITED')) {
+      $('authNotice').textContent = '暂时无法恢复，稍后重试或输入密码登录';
+      schedule();
     } else {
-        init();
+      if (resume) {
+        if (saved.get('resume') === request.token) saved.set('resume',null);
+        clearAccount();
+      }
+      $('authNotice').textContent = error.message;
     }
-})();
+  } finally {
+    if (epoch === authEpoch) $('enter').disabled = $('signup').disabled = false;
+  }
+}
+function network(message = '') {
+  for (const id of ['network','connection']) {
+    $(id).hidden = !message;
+    $(id).textContent = message;
+  }
+  updateComposer();
+}
+function schedule() {
+  clearTimeout(retry);
+  if (++attempts <= 6) retry = setTimeout(reconnect,Math.min(30000,1000*2**(attempts-1))+Math.random()*300);
+  else network('未能恢复连接，点击重试');
+}
+function reconnect() {
+  if (state.ready || loggingOut) return;
+  const token = saved.get('resume');
+  if (state.me && state.credential !== token) {
+    clearAccount();
+    $('authNotice').textContent = '此账号已在其他页面更新登录状态，请重新登录';
+    return;
+  }
+  if (token) authenticate({token});
+  else { clearAccount(); $('authNotice').textContent = '连接已断开，请重新登录'; }
+}
+function disconnected(code) {
+  if (loggingOut || !state.me || !state.ready) return;
+  state.ready = false;
+  state.selection++;
+  state.membership++;
+  clearInterval(heartbeat);
+  panels.close();
+  for (const room of state.rooms.values()) {
+    room.gap = true;
+    clearTimeout(room.syncTimer);
+    clearTimeout(room.readTimer);
+    room.syncTimer = room.readTimer = 0;
+    if (room.group) {
+      room.aborted = true;
+      room.saved.clear();
+      room.members.clear();
+    }
+  }
+  if (code === 4001 || !saved.get('resume')) {
+    if (code === 4001 && saved.get('resume') === state.credential) saved.set('resume',null);
+    clearAccount();
+    $('authNotice').textContent = code === 4001 ? '账号已在另一处登录' : '连接已断开，请重新登录';
+    return;
+  }
+  if (state.room?.group) {
+    $('messages').replaceChildren();
+    $('title').replaceChildren();
+    $('earlier').hidden = $('unseen').hidden = $('jump').hidden = true;
+    $('editor').value = '';
+    $('quoteBar').replaceChildren();
+    state.room.quote = '';
+  }
+  state.groups = [];
+  state.hidden = state.hidden.filter(v => !v.group);
+  state.conversations = state.conversations.filter(v => !v.group);
+  renderList();
+  network('连接已断开，正在恢复…');
+  schedule();
+}
+async function logout() {
+  if (loggingOut) return;
+  loggingOut = true;
+  ++authEpoch;
+  const connected = state.ready && wire.online;
+  const account = state.me?.qqId;
+  if (saved.get('resume') === state.credential) saved.set('resume',null);
+  saved.set('logout',JSON.stringify({account,at:Date.now()}));
+  clearAccount();
+  $('enter').disabled = $('signup').disabled = true;
+  $('authNotice').textContent = '本机已退出，正在确认其他登录状态…';
+  try {
+    const result = connected ? await wire.request('LOGOUT_REQ') : null;
+    if (result?.revocation !== 'complete') throw Error();
+    $('authNotice').textContent = '已退出登录';
+  } catch { $('authNotice').textContent = '本机已退出，其他登录的撤销结果未确认'; }
+  finally {
+    wire.close();
+    loggingOut = false;
+    $('enter').disabled = $('signup').disabled = false;
+  }
+}
+window.addEventListener('storage',event => {
+  if (event.key !== 'qingyu.logout' || !event.newValue || !state.me) return;
+  try { if (JSON.parse(event.newValue)?.account !== state.me.qqId) return; }
+  catch { return; }
+  ++authEpoch;
+  wire.close();
+  clearAccount();
+  $('authNotice').textContent = '已从另一个页面退出';
+});
+$('network').onclick = $('connection').onclick = reconnect;
+window.addEventListener('online',reconnect);
+
+const endpoints = {friends:'FRIEND_LIST_REQ',groups:'GROUP_LIST_REQ',
+  conversations:'CONVERSATION_LIST_REQ',requests:'FRIEND_REQ_LIST'};
+function refresh(...parts) {
+  if (!state.ready) return;
+  for (const key of parts) state.pendingRefresh.add(key);
+  if (state.busy || state.refreshTimer) return;
+  state.refreshTimer = setTimeout(()=>refreshNow([]),300);
+}
+async function refreshNow(keys) {
+  const account = state;
+  if (!account.ready) return;
+  clearTimeout(account.refreshTimer);
+  account.refreshTimer = 0;
+  keys.forEach(k=>account.pendingRefresh.add(k));
+  if (account.busy) return;
+  account.busy = true;
+  const todo = [...account.pendingRefresh];
+  account.pendingRefresh.clear();
+  const version = account.mutation, membership = account.membership;
+  // Keep the two replies independent in transit but publish group previews only
+  // after checking the current membership list. A late reply cannot restore a removed group.
+  let pendingConversations = null;
+  await Promise.all(todo.map(async key => {
+    try {
+      const data = await api(endpoints[key]);
+      if (account !== state || !state.ready) return;
+      if (key === 'groups' && membership !== account.membership) { refresh(key); return; }
+      if (key === 'conversations') { pendingConversations = data; return; }
+      account.failed.delete(key);
+      if (key === 'requests') {
+        account.requests = data.pendingCount;
+        account.received = data.received;
+        account.sent = data.sent;
+      } else if (key === 'groups') {
+        account.groups = data.groups;
+        keepAllowedGroups();
+      } else account.friends = data.friends;
+    } catch (error) {
+      if (account === state && account.ready) {
+        account.failed.add(key);
+        if (key === 'groups' || key === 'conversations') {
+          // Private history remains usable while membership cannot be verified.
+          if (key === 'groups') account.groups = [];
+          keepAllowedGroups(true);
+          renderList();
+        }
+      }
+    }
+  }));
+  account.busy = false;
+  if (account !== state || !account.ready) return;
+  if (pendingConversations) {
+    if (version !== account.mutation || membership !== account.membership) refresh('conversations');
+    else {
+      account.failed.delete('conversations');
+      account.conversations = pendingConversations.conversations;
+      account.hidden = pendingConversations.hidden;
+      account.loaded = true;
+      keepAllowedGroups();
+      const room = account.room;
+      const item = room && summary(room.key);
+      if (room && item?.lastMsgId > room.through && !room.syncing && !room.aborted) scheduleSync(room);
+      if (room && item?.unread && !room.gap && !room.syncing) markRead();
+    }
+  }
+  renderList();
+  if (account.room) renderTitle();
+  if (account.pendingRefresh.size) refresh();
+}
+function keepAllowedGroups(unavailable = false) {
+  const allowed = new Set(state.groups.map(g=>String(g.groupId)));
+  const permits = id => !unavailable && !state.failed.has('groups') && allowed.has(String(id));
+  const visible = v => !v.group || permits(v.peerId);
+  const removedHidden = state.hidden.some(v => !visible(v));
+  state.conversations = state.conversations.filter(visible);
+  state.hidden = state.hidden.filter(visible);
+  if (removedHidden) panels.close();
+  for (const r of state.rooms.values()) if (r.group && !permits(r.id)) discard(r);
+}
+$('refreshWarning').onclick = () => refreshNow(Object.keys(endpoints));
+function summary(key) { return state.conversations.find(v => keyFor(v.peerId,v.group) === key); }
+function label(id,group) {
+  const item = summary(keyFor(id,group));
+  const user = state.friends.find(f=>f.qqId===id);
+  const team = state.groups.find(g=>String(g.groupId)===String(id));
+  if (group) return {peerName:team?.name || item?.peerName || '群聊 '+id, peerId:id, group:true, ...team};
+  return {...item, ...user,peerName:user?.nickname || item?.peerName || id,peerId:id};
+}
+function discard(room) {
+  // Keep a way to check an in-flight send even if the room was hidden while waiting.
+  for (const id of room.outgoing.keys()) state.unverified.add(id);
+  room.aborted = true;
+  clearTimeout(room.syncTimer);
+  clearTimeout(room.readTimer);
+  state.rooms.delete(room.key);
+  saveReceiptKeys();
+  if (state.room === room) {
+    $('unseen').hidden = $('jump').hidden = true;
+    $('quoteBar').replaceChildren();
+    panels.close();
+    state.room = null;
+    $('messages').replaceChildren();
+    $('editor').value = '';
+    $('title').replaceChildren();
+    $('idle').hidden = false;
+    $('room').hidden = true;
+    $('app').classList.remove('inRoom');
+  }
+}
+function pushed(type, body) {
+  if (!state.ready || !state.me) return;
+  if (type === 'STATUS_NOTIFY') {
+    const person = state.friends.find(u=>u.qqId === body.qqId);
+    if (person) {
+      person.online = body.online;
+      if (body.nickname) person.nickname = body.nickname;
+      for (const field of ['avatarUrl','signature']) if (field in body) person[field] = body[field];
+    }
+    const item = summary(keyFor(body.qqId));
+    if (item) {
+      item.online = body.online;
+      if (body.nickname) item.peerName = body.nickname;
+      if ('avatarUrl' in body) item.avatarUrl = body.avatarUrl;
+    }
+    for (const r of state.rooms.values()) {
+      const member = r.members.get(body.qqId);
+      if (member) Object.assign(member,body);
+    }
+    renderList();
+    if (state.room) {
+      renderTitle();
+      if ('avatarUrl' in body) renderThread(nearBottom());
+    }
+    return;
+  }
+  if (type === 'FRIEND_REQ_NOTIFY' || type === 'FRIEND_UPDATE') {
+    refresh('requests','friends','groups','conversations');
+    if (type === 'FRIEND_REQ_NOTIFY') toast('收到新的好友申请');
+    return;
+  }
+  if (type === 'MSG_ACK') {
+    const room = state.rooms.get(keyFor(body.peerId,body.group));
+    if (room?.acknowledge(body)) { saveReceiptKeys(); updated(room); }
+    return;
+  }
+  const group = type === 'GROUP_CHAT';
+  const key = keyFor(group ? body.toId : body.fromId, group);
+  const room = state.rooms.get(key);
+  if (room && !room.aborted) {
+    const wasNear = nearBottom();
+    const freshMessage = !room.saved.has(body.msgId);
+    room.merge(body);
+    if (state.room === room) {
+      if (!wasNear && freshMessage) state.offscreen++;
+      renderThread(wasNear);
+      scheduleSync(room);
+    }
+  }
+  state.mutation++;
+  refresh('conversations');
+}
+
+function nav(name) {
+  panels.close();
+  state.panel = name;
+  state.unreadOnly = false;
+  $('filter').value = '';
+  $('app').classList.remove('inRoom');
+  renderList();
+}
+$('chats').onclick = ()=>nav('chats');
+$('contacts').onclick = ()=>nav('contacts');
+$('scope').onclick = () => {
+  if (state.panel === 'contacts') panels.search();
+  else { state.unreadOnly = !state.unreadOnly; renderList(); }
+};
+$('filter').oninput = renderList;
+$('filter').onkeydown = e => {
+  if (e.isComposing) return;
+  if (e.key === 'Enter') $('list').querySelector('.row')?.click();
+  if (e.key === 'ArrowDown') { e.preventDefault(); $('list').querySelector('.row')?.focus(); }
+};
+$('list').onkeydown = e => {
+  if (!['ArrowUp','ArrowDown'].includes(e.key)) return;
+  const rows = [...$('list').querySelectorAll('.row')], i = rows.indexOf(document.activeElement);
+  if (i<0) return;
+  e.preventDefault();
+  const target = e.key==='ArrowDown' ? rows[i+1] : (rows[i-1] || $('filter'));
+  target?.focus();
+};
+function badge(count, target) {
+  const n = $(target).querySelector('i');
+  n.hidden = !count;
+  n.textContent = count > 99 ? '99+' : count;
+}
+function renderList() {
+  if (!state.me) return;
+  const chat = state.panel === 'chats';
+  const q = $('filter').value.trim().toLowerCase();
+  const hits = (...parts) => !q || parts.some(v=>String(v ?? '').toLowerCase().includes(q));
+  $('chats').classList.toggle('selected',chat);
+  $('contacts').classList.toggle('selected',!chat);
+  $('panelTitle').textContent = q ? '搜索结果' : chat ? '消息' : '联系人';
+  $('scope').textContent = chat ? state.unreadOnly ? '全部消息' : '只看未读' : '添加好友';
+  $('refreshWarning').hidden = !state.failed.size || !state.ready;
+  const count = state.conversations.reduce((n,v)=>n+(v.muted ? 0 : v.unread),0);
+  badge(count,'chats');
+  badge(state.requests,'contacts');
+  document.title = (count ? '('+count+') ' : '') + '轻语 · 聊天';
+  const out = document.createDocumentFragment();
+  const displayed = new Set();
+  const add = (person, group, preview, v) => {
+    const id = String(group ? person.groupId ?? person.peerId : person.qqId ?? person.peerId);
+    const name = person.nickname || person.name || person.peerName || id;
+    const key = keyFor(id,group);
+    if (displayed.has(key) || !hits(name,id,preview)) return;
+    displayed.add(key);
+    const active = key === state.room?.key &&
+      (!matchMedia('(max-width:760px)').matches || $('app').classList.contains('inRoom'));
+    const row = button('',()=>openRoom(id,group), null, 'row'+(active?' active':'')+(v?.pinned?' pinned':''));
+    row.dataset.key = key;
+    row.title = name;
+    if (v) row.oncontextmenu = event => {
+      event.preventDefault();
+      panels.menu(v, event);
+    };
+    const face = avatar(person,'',group);
+    if (!group && person.online) face.append(el('span','presence'));
+    const info = el('span','rowInfo');
+    const heading = el('span','rowHeading');
+    heading.append(el('strong','cut',name));
+    if (v?.pinned) heading.append(icon('pin'));
+    if (v) heading.append(el('time','',time(v.timestamp)));
+    const under = el('span','rowSub');
+    const room = state.rooms.get(key);
+    const draft = !active && room && (room.draft || room.quote);
+    const text = el('span','cut');
+    if (!active && room && [...room.outgoing.values()].some(m=>m.state !== 'sending'))
+      text.append(el('em','','[待核实] '),document.createTextNode(preview));
+    else if (draft) text.append(el('em','','[草稿] '),document.createTextNode(draft));
+    else text.textContent = preview;
+    under.append(text);
+    if (v?.muted) under.append(icon('mute'));
+    if (v?.unread) under.append(el('i',v.muted?'quiet':'',v.unread>99?'99+':v.unread));
+    info.append(heading,under);
+    row.append(face,info);
+    out.append(row);
+  };
+  if (chat) {
+    for (const v of state.conversations) {
+      if (state.unreadOnly && !v.unread && !q) continue;
+      const from = v.group && !v.lastFromMe ? (v.lastAuthor || '群成员')+'：' : '';
+      add({...v,...label(v.peerId,v.group)},v.group,from + v.lastContent,v);
+    }
+    for (const room of state.rooms.values()) {
+      if (!room.aborted && !state.unreadOnly && (room.draft || room.outgoing.size || state.room === room) &&
+          !state.hidden.some(v=>keyFor(v.peerId,v.group)===room.key))
+        add(label(room.id,room.group),room.group,room.outgoing.size ? '等待确认' : '开始对话');
+    }
+  }
+  if (!chat || q) {
+    if (!q) {
+      const incoming = button('新的朋友',panels.requests,'add','newContacts');
+      if (state.requests) incoming.append(el('i','',state.requests));
+      incoming.append(icon('next'));
+      out.append(incoming);
+    }
+    const people = state.friends.filter(v => hits(v.nickname,v.qqId));
+    const teams = state.groups.filter(v=>hits(v.name,v.groupId));
+    if (people.length || !q) out.append(el('h3','category','我的好友  '+people.filter(v=>v.online).length+'/'+people.length));
+    for (const user of people.sort((a,b)=>Number(b.online)-Number(a.online) || a.nickname.localeCompare(b.nickname,'zh')))
+      add(user,false,(user.online?'在线':'离线')+(user.signature?' · '+user.signature:''));
+    if (teams.length || !q) out.append(el('h3','category','群聊  '+teams.length));
+    for (const g of teams) add(g,true,g.memberCount+' 人'+(g.isOwner?' · 我创建的':''));
+  }
+  if (!displayed.size) {
+    const blank = el('div','blank');
+    const status = q ? '没有匹配的会话或联系人' : state.failed.size ? '未能获取列表' :
+      !state.loaded ? '正在同步…' : !chat ? '还没有联系人' : state.unreadOnly ? '没有未读消息' : '还没有会话';
+    blank.append(el('p','',status));
+    if (!state.failed.size && !state.unreadOnly && state.loaded) blank.append(button(q?'查找新朋友':'添加好友',()=>panels.search(q),'add','link'));
+    out.append(blank);
+  }
+  if (state.hidden.length && !q) out.append(button('已隐藏的会话  '+state.hidden.length,panels.hidden,'hide','hiddenChats'));
+  const activeRow = document.activeElement?.dataset.key;
+  $('list').replaceChildren(out);
+  if (activeRow) [...$('list').querySelectorAll('.row')].find(n=>n.dataset.key===activeRow)?.focus({preventScroll:true});
+}
+
+function renderTitle() {
+  const r = state.room;
+  if (!r) return;
+  const v = label(r.id,r.group);
+  const status = el('span','subhead');
+  if (r.group) status.append((v.memberCount || r.members.size || '—')+' 位成员');
+  else {
+    status.append(el('span','dot'+(v.online?' on':'')),document.createTextNode(v.online?'在线':'离线'));
+    if (v.signature) status.append(el('span','cut',' · '+v.signature));
+  }
+  $('title').replaceChildren(el('strong','cut',v.peerName),status);
+  $('people').hidden = !r.group;
+}
+async function changePreference(item,action) {
+  const {peerId,group} = item;
+  const account = state;
+  try { await api('CONV_UPDATE_REQ',{peerId:String(peerId),group:!!group,action}); }
+  catch (e) {
+    if (group && account === state && (e.code === 'FORBIDDEN' || block(e))) {
+      const room = state.rooms.get(keyFor(peerId,true));
+      if (room) roomError(room,e);
+      else invalidateGroup(String(peerId),e);
+    }
+    throw e;
+  }
+  if (account !== state) return;
+  const key = keyFor(peerId,group);
+  if (action === 'hide' && state.room?.key === key) discard(state.room);
+  state.mutation++;
+  await refreshNow(['conversations']);
+}
+async function openRoom(id,group=false) {
+  if (!state.ready) return toast('连接恢复后再打开会话');
+  id = String(id);
+  const key = keyFor(id,group);
+  const account = state;
+  panels.close();
+  const selection = ++state.selection;
+  const hidden = state.hidden.find(v=>keyFor(v.peerId,v.group)===key);
+  if (group && !state.groups.some(item=>String(item.groupId)===id)) {
+    refresh('groups','conversations');
+    return toast('请先刷新群聊列表');
+  }
+  if (hidden) {
+    try { await changePreference(hidden,'unhide'); }
+    catch (e) { toast(e.message); return; }
+    if (account !== state || selection !== state.selection || !state.ready) return;
+  }
+  let r = state.rooms.get(key);
+  if (!r || r.aborted) {
+    const previous = r;
+    r = new Timeline(id,group,state.me.qqId);
+    if (previous && previous.me === state.me.qqId) {
+      r.draft = previous.draft;
+      r.outgoing = previous.outgoing;
+    }
+    state.rooms.set(key,r);
+  }
+  if (state.room !== r) {
+    r.separator = summary(key)?.firstUnreadId || 0;
+    $('messages').replaceChildren();
+  }
+  state.room = r;
+  state.offscreen = 0;
+  $('app').classList.add('inRoom');
+  $('idle').hidden = true;
+  $('room').hidden = false;
+  $('editor').value = r.draft;
+  $('filter').value = '';
+  $('composer').classList.remove('expanded');
+  restoreComposerSize();
+  renderTitle();
+  renderList();
+  renderThread(true);
+  updateComposer();
+  if (matchMedia('(min-width: 761px)').matches) $('editor').focus();
+  if (group) {
+    api('GROUP_MEMBERS_REQ',{groupId:id}).then(data=>{
+      if (r.aborted || account !== state) return;
+      r.members = new Map(data.members.map(v=>[v.qqId,v]));
+      if (state.room === r) { renderTitle(); renderThread(nearBottom()); }
+    }).catch(e=>roomError(r,e));
+  }
+  await synchronize(r);
+}
+function invalidateGroup(id,error) {
+  state.membership++;
+  state.mutation++;
+  state.groups = state.groups.filter(v=>String(v.groupId)!==id);
+  keepAllowedGroups();
+  if (error.code === 'FORBIDDEN') {
+    toast('当前没有该群的访问权限');
+    refresh('groups','conversations');
+  } else {
+    state.failed.add('conversations');
+    toast('暂时无法确认群聊权限，请刷新列表后重试');
+    refresh('groups','conversations');
+  }
+  renderList();
+}
+function roomError(r,error) {
+  if (r.aborted || r.me !== state.me?.qqId) return;
+  if (r.group) {
+    // Abort all concurrent page loads, including member and history requests.
+    // Stale promises still hold the old timeline reference, never the new one.
+    invalidateGroup(r.id,error);
+    return;
+  }
+  r.error = error.message;
+  if (state.room === r) renderThread(false);
+}
+function page(r,cursor) {
+  return api('CHAT_HISTORY_REQ',{peerId:r.id,group:r.group,limit:40,...cursor});
+}
+function scheduleSync(r) {
+  r.gap = true;
+  if (r.syncTimer || r.aborted) return;
+  r.syncTimer = setTimeout(() => {
+    r.syncTimer = 0;
+    if (state.room === r) synchronize(r);
+  },380);
+}
+async function synchronize(r) {
+  clearTimeout(r.syncTimer);
+  r.syncTimer = 0;
+  if (r.aborted || !state.ready) return;
+  if (r.syncing) { r.dirty = true; return; }
+  r.error = '';
+  const show = () => { saveReceiptKeys(); if (state.room === r) renderThread(!r.started || nearBottom()); };
+  const first = !r.started;
+  try {
+    await r.sync(cursor=>page(r,cursor),summary(r.key)?.firstUnreadId || r.separator || 0,show);
+    if (state.room === r && !r.aborted) {
+      renderThread(first || nearBottom());
+      markRead();
+    }
+  } catch (error) { roomError(r,error); }
+}
+async function loadOlder() {
+  const r = state.room;
+  if (!r || r.loading || !r.older || !r.oldest || r.aborted) return;
+  r.loading = true;
+  $('earlier').disabled = true;
+  try {
+    const data = await page(r,{beforeMsgId:r.oldest});
+    if (r.aborted) return;
+    r.ingest(data,'older');
+    if (state.room !== r) return;
+    const log = $('log'), previous = log.scrollHeight, offset = log.scrollTop;
+    renderThread(false);
+    log.scrollTop = offset + log.scrollHeight - previous;
+  } catch (e) {
+    if (r.group || e.code === 'FORBIDDEN') roomError(r,e);
+    else toast('历史记录加载失败，请重试');
+  } finally {
+    r.loading = false;
+    if (state.room === r) $('earlier').disabled = false;
+  }
+}
+function nearBottom() {
+  const log = $('log');
+  return log.scrollHeight - log.scrollTop - log.clientHeight < 48;
+}
+function bottom() {
+  $('log').scrollTop = $('log').scrollHeight;
+  $('jump').hidden = true;
+  state.offscreen = 0;
+  markRead();
+}
+function messageRow(r,msg,author,mine) {
+  const row = el('div','message'+(mine?' mine':''));
+  if (msg.msgId) row.dataset.id = String(msg.msgId);
+  if (msg.clientMsgId) row.dataset.client = msg.clientMsgId;
+  const info = el('div','bubbleBox');
+  if (!mine && r.group) info.append(el('small','author',author.nickname || msg.fromId));
+  const bubble = el('div','bubble',msg.content);
+  bubble.title = time(msg.timestamp,true) + (mine && msg.state==='saved' ? ' · 已保存' : '');
+  const options = iconButton('消息操作',e=>panels.messageMenu(msg,e), 'more');
+  bubble.oncontextmenu = e => {
+    if (getSelection()?.toString()) return;
+    e.preventDefault();
+    panels.messageMenu(msg,e);
+  };
+  info.append(bubble);
+  let marker;
+  if (mine && msg.state !== 'saved') {
+    if (msg.state === 'sending') marker = el('small','waiting','发送中');
+    else {
+      marker = msg.state === 'conflict' ? button('冲突',()=>toast(msg.reason),null,'resend') :
+        button(msg.state==='unknown'?'待核实':'重试',()=>verifyOrRetry(r,msg,true),null,'resend');
+      marker.title = msg.reason || '查询后重试';
+    }
+  }
+  const user = button('',()=>panels.card(author,msg.fromId),null,'faceButton');
+  user.title = mine ? '个人资料' : '查看'+(author.nickname || author.peerName || msg.fromId)+'的资料';
+  user.append(avatar(author,'tiny'));
+  row.append(user, info);
+  if (marker) row.append(marker);
+  row.append(options);
+  return row;
+}
+
+// Retain stable bubble nodes when a live push is followed by a history page.
+// This preserves selections and keyboard focus and avoids rebuilding every avatar.
+const rendered = new WeakMap();
+function renderThread(scroll) {
+  const r = state.room;
+  if (!r || r.aborted) return;
+  const log = $('log'), host = $('messages'), old = log.scrollTop;
+  const entries = r.entries, rows = [];
+  $('earlier').hidden = !r.older || !!r.error;
+  $('earlier').disabled = !!r.loading;
+  if (r.error) rows.push(button('同步失败，点击重试',()=>synchronize(r),null,'retryHistory'));
+  else if (!entries.length) rows.push(el('p','begin',r.started?'还没有消息，来打个招呼吧':'正在载入聊天记录…'));
+  const authors = new Map();
+  let last = 0;
+  for (const msg of entries) {
+    const mine = msg.fromId === state.me.qqId;
+    if (!authors.has(msg.fromId)) authors.set(msg.fromId,
+      mine ? state.me : r.members.get(msg.fromId) || state.friends.find(f=>f.qqId===msg.fromId) ||
+      summary(keyFor(msg.fromId)) || {qqId:msg.fromId});
+    const author = authors.get(msg.fromId);
+    if (Math.abs(msg.timestamp-last) > 300000) rows.push(el('time','stamp',time(msg.timestamp,true)));
+    last = msg.timestamp;
+    if (r.separator && r.separator === msg.msgId && !mine) rows.push(el('div','unreadLine','以下是新消息'));
+    const prior = rendered.get(msg);
+    const name = author.nickname || author.peerName;
+    if (prior && prior.state===msg.state && prior.name===name && prior.avatar===author.avatarUrl &&
+        prior.reason===msg.reason && prior.author===author) rows.push(prior.row);
+    else {
+      const row = messageRow(r,msg,author,mine);
+      rendered.set(msg,{row,state:msg.state,name,avatar:author.avatarUrl,reason:msg.reason,author});
+      rows.push(row);
+    }
+  }
+  const keep = new Set(rows);
+  for (const n of Array.from(host.children)) if (!keep.has(n)) n.remove();
+  let cursor = host.firstChild;
+  for (const n of rows) {
+    if (cursor === n) cursor = cursor.nextSibling;
+    else host.insertBefore(n,cursor);
+  }
+  if (scroll) bottom();
+  else {
+    log.scrollTop = old;
+    $('jump').hidden = nearBottom();
+    $('jump').textContent = state.offscreen ? state.offscreen + ' 条新消息 ↓' : '回到最新 ↓';
+  }
+  updateUnseen();
+}
+function updateUnseen() {
+  const line = $('messages').querySelector('.unreadLine');
+  $('unseen').hidden = !line || line.getBoundingClientRect().bottom >= $('log').getBoundingClientRect().top;
+}
+$('unseen').onclick = () => {
+  $('messages').querySelector('.unreadLine')?.scrollIntoView({block:'start'});
+  updateUnseen();
+};
+function markRead() {
+  const r = state.room;
+  if (!r || !state.ready || r.readTimer || !r.readCandidate) return;
+  r.readTimer = setTimeout(() => {
+    r.readTimer = 0;
+    if (r === state.room) confirmRead(r);
+  },200);
+}
+async function confirmRead(r) {
+  if (!r || !state.ready || r.reading || document.hidden || !nearBottom() || !r.readCandidate ||
+      (matchMedia('(max-width:760px)').matches && !$('app').classList.contains('inRoom'))) return;
+  const lastMsgId = r.readCandidate;
+  r.reading = true;
+  let done = false;
+  try {
+    const data = await api('MSG_READ_REQ',{peerId:r.id,group:r.group,lastMsgId});
+    if (r.aborted || r.me !== state.me?.qqId || data.peerId !== r.id || data.group !== r.group ||
+        data.lastMsgId !== lastMsgId) return;
+    r.read = Math.max(r.read,lastMsgId);
+    state.mutation++;
+    refresh('conversations');
+    done = true;
+  } catch (e) {
+    if (r.group && (e.code === 'FORBIDDEN' || block(e))) roomError(r,e);
+    else if (state.room === r && state.ready) {
+      toast('已读状态尚未同步');
+      r.readTimer = setTimeout(()=>{ r.readTimer = 0; if (r === state.room) markRead(); },10000);
+    }
+  } finally {
+    r.reading = false;
+    if (done && state.room===r && r.readCandidate) markRead();
+  }
+}
+$('log').onscroll = () => {
+  updateUnseen();
+  if (nearBottom()) {
+    state.offscreen = 0;
+    $('jump').hidden = true;
+    markRead();
+  } else {
+    $('jump').hidden = false;
+    $('jump').textContent = state.offscreen ? state.offscreen+' 条新消息 ↓' : '回到最新 ↓';
+  }
+};
+document.addEventListener('visibilitychange',()=>{
+  if (!document.hidden && state.ready) {
+    refresh('conversations','groups','requests');
+    if (state.room) synchronize(state.room);
+  }
+});
+$('earlier').onclick = loadOlder;
+$('jump').onclick = bottom;
+$('back').onclick = () => {
+  panels.close();
+  $('app').classList.remove('inRoom');
+  renderList();
+};
+
+function updated(r) {
+  if (r.aborted) return;
+  state.mutation++;
+  if (state.room === r) { renderThread(nearBottom()); scheduleSync(r); }
+  refresh('conversations');
+}
+// Only opaque request IDs survive reload. No drafts or message bodies go into web storage.
+function allPending() {
+  const keys = new Set(state.unverified);
+  for (const r of state.rooms.values()) for (const key of r.outgoing.keys()) keys.add(key);
+  return keys;
+}
+function restoreReceiptKeys() {
+  try {
+    const live = allPending();
+    for (const key of pendingKeys(sessionStorage.getItem('qingyu.pending.'+state.me.qqId)))
+      if (!live.has(key)) state.unverified.add(key);
+    const group = pendingKeys(sessionStorage.getItem('qingyu.create.'+state.me.qqId));
+    if (!state.creation && group.size === 1) state.creation = {key:[...group][0]};
+  } catch { /* In-memory delivery still works when storage is disabled. */ }
+  pendingNotice();
+}
+function pendingNotice() {
+  const labels = [];
+  if (state.unverified.size) labels.push(state.unverified.size+' 条发送');
+  if (state.creation && !state.creation.sending) labels.push('1 次建群');
+  $('pendingNotice').hidden = labels.length === 0;
+  $('pendingNotice').textContent = labels.length ? labels.join('、')+' 待核实 ›' : '';
+}
+function rememberGroup(creation) {
+  state.creation = creation;
+  try {
+    const name = 'qingyu.create.'+state.me.qqId;
+    if (creation) sessionStorage.setItem(name,JSON.stringify([creation.key]));
+    else sessionStorage.removeItem(name);
+  } catch { /* In-memory replay is still possible. */ }
+  pendingNotice();
+}
+async function verifyGroup() {
+  const account = state, creation = state.creation;
+  if (!creation || creation.sending) return;
+  const result = await api('GROUP_LIST_REQ',{creationKey:creation.key});
+  if (account !== state || state.creation !== creation) return;
+  const match = result.groups.find(g=>g.isOwner && g.groupId === result.createdGroupId);
+  if (!match) throw Error('暂未查到创建记录。可使用原名单和群名再次提交，将沿用原编号。');
+  rememberGroup(null);
+  state.membership++;
+  state.groups = result.groups;
+  state.failed.delete('groups');
+  keepAllowedGroups();
+  refresh('conversations');
+  openRoom(match.groupId,true);
+  toast('已核实群聊创建成功');
+}
+function saveReceiptKeys() {
+  if (!state.me) return;
+  pendingNotice();
+  try {
+    const name = 'qingyu.pending.'+state.me.qqId;
+    const keys = allPending();
+    if (keys.size) sessionStorage.setItem(name,JSON.stringify([...keys]));
+    else sessionStorage.removeItem(name);
+  } catch { /* Keep the in-memory queue. */ }
+}
+async function checkReceipts() {
+  const account = state;
+  if (account.checking || !account.ready) return;
+  account.checking = true;
+  let confirmed = 0;
+  try {
+    for (const key of allPending()) {
+      if (account !== state || !account.ready) return;
+      const r = [...account.rooms.values()].find(r=>r.outgoing.has(key) && !r.aborted);
+      if (r) { await verifyOrRetry(r,r.outgoing.get(key),false); continue; }
+      if (!account.unverified.has(key)) continue;
+      const reply = await api('MSG_STATUS_REQ',{clientMsgId:key});
+      if (account !== state) return;
+      if (confirmedReceipt(reply,key,account.me.qqId)) {
+        account.unverified.delete(key);
+        confirmed++;
+        refresh('conversations');
+      }
+    }
+    if (account === state && confirmed) toast('已核实 '+confirmed+' 条消息已保存');
+  } catch {
+    if (state === account && account.ready) toast('发送记录暂时无法核实，请稍后重试');
+  } finally {
+    account.checking = false;
+    if (account === state) saveReceiptKeys();
+  }
+}
+async function verifyOrRetry(r,msg,retryNow) {
+  if (!msg || msg.checking || msg.state === 'sending' || !state.ready) return;
+  msg.checking = true;
+  try {
+    const result = await api('MSG_STATUS_REQ',{clientMsgId:msg.clientMsgId});
+    if (r.aborted || !r.outgoing.has(msg.clientMsgId)) return;
+    if (result.found) {
+      if (!confirmedReceipt(result,msg.clientMsgId,r.me) || !sameRoom(result.message,r,r.me) ||
+          result.message.content !== msg.content) {
+        r.fail(msg.clientMsgId,'conflict','编号对应内容不同，请先核对记录');
+        throw Error('编号对应内容不同，停止重试');
+      }
+      r.merge(result.message);
+      updated(r);
+    } else if (retryNow) await deliver(r,msg);
+    else r.fail(msg.clientMsgId,'failed','未查到记录，点击重试');
+  } catch (e) {
+    if (r.group && e.code === 'FORBIDDEN') roomError(r,e);
+    else if (state.room === r) toast(e.message);
+  } finally {
+    msg.checking = false;
+    if (state.room === r) renderThread(nearBottom());
+    if (!r.aborted) saveReceiptKeys();
+  }
+}
+async function deliver(r,msg) {
+  msg.attempts++;
+  msg.lastAttempt = Date.now();
+  msg.state = 'sending';
+  saveReceiptKeys();
+  if (state.room === r) renderThread(true);
+  try {
+    const ack = await api(msg.msgType,msg.content,msg.clientMsgId,r.id);
+    if (r.aborted) return;
+    if (r.acknowledge(ack)) updated(r);
+    else r.fail(msg.clientMsgId,'unknown','请核对原消息');
+  } catch (e) {
+    r.fail(msg.clientMsgId,e.code==='CONFLICT'?'conflict':block(e)?'unknown':'failed',e.message);
+    if (e.code === 'FORBIDDEN') roomError(r,e);
+    else if (state.room === r && state.ready) toast(e.message);
+  } finally {
+    if (!r.aborted) { saveReceiptKeys(); renderList(); }
+    if (state.room === r) renderThread(nearBottom());
+  }
+}
+function send() {
+  const r = state.room;
+  if (!state.ready || !r || r.aborted || !r.draft.trim() || $('send').disabled) return;
+  if (r.outgoing.size >= 50 || allPending().size >= 100) return toast('请先核实待确认的消息');
+  try {
+    const msg = r.submit(r.quote+r.draft);
+    r.quote = r.draft = $('editor').value = '';
+    $('editor').focus();
+    updateComposer();
+    panels.closeFloat();
+    deliver(r,msg);
+  } catch (e) { toast(e.message); }
+}
+function updateComposer() {
+  const r = state.room;
+  const n = (r?.draft.length||0)+(r?.quote.length||0);
+  $('counter').textContent = n >= 3500 ? n+' / 4000' : '';
+  $('counter').classList.toggle('tooLong',n>4000);
+  $('editor').disabled = !state.ready;
+  $('send').disabled = !state.ready || !r?.draft.trim() || n>4000;
+  $('shortcut').textContent = state.enter ? 'Enter 发送，Shift + Enter 换行' : 'Ctrl + Enter 发送';
+  $('quoteBar').hidden = !r?.quote;
+  if (r?.quote) $('quoteBar').replaceChildren(el('span','cut',r.quote),iconButton('取消引用',()=>{
+    r.quote = ''; updateComposer();
+  },'close'));
+}
+$('editor').oninput = () => {
+  if (state.room) state.room.draft = $('editor').value;
+  updateComposer();
+};
+$('editor').onkeydown = e => {
+  if (e.isComposing || e.keyCode===229) return;
+  if (e.key === 'Enter' && !e.shiftKey && (state.enter ? !e.ctrlKey && !e.metaKey : e.ctrlKey || e.metaKey)) {
+    e.preventDefault();
+    send();
+  }
+};
+$('send').onclick = send;
+const divider = $('divider'), composer = $('composer');
+let drag = null;
+function sizeComposer(requested, pin) {
+  const min = 132, max = Math.max(min,Math.floor($('room').clientHeight*.53));
+  const px = Math.round(Math.min(max, Math.max(min,requested)));
+  composer.style.flexBasis = px+'px';
+  divider.setAttribute('aria-valuemin',min);
+  divider.setAttribute('aria-valuemax',max);
+  divider.setAttribute('aria-valuenow',px);
+  if (pin) bottom();
+  updateUnseen();
+}
+function restoreComposerSize() {
+  composer.style.flexBasis = '';
+  if (matchMedia('(max-width:760px)').matches || !state.room || $('room').hidden) return;
+  const preferred = Number(saved.get('composer'));
+  if (!composer.classList.contains('expanded') && preferred > 0) sizeComposer(preferred,false);
+  else divider.setAttribute('aria-valuenow',composer.offsetHeight);
+}
+divider.onpointerdown = e => {
+  if (e.button !== 0) return;
+  drag = {id:e.pointerId,start:e.clientY,height:composer.offsetHeight,pin:nearBottom()};
+  divider.setPointerCapture(e.pointerId);
+  e.preventDefault();
+};
+divider.onpointermove = e => {
+  if (drag?.id !== e.pointerId) return;
+  composer.classList.remove('expanded');
+  sizeComposer(drag.height+drag.start-e.clientY,drag.pin);
+};
+divider.onlostpointercapture = () => {
+  if (drag) saved.set('composer',String(composer.offsetHeight));
+  drag = null;
+};
+divider.ondblclick = () => {
+  const pin = nearBottom();
+  saved.set('composer',null);
+  composer.classList.remove('expanded');
+  restoreComposerSize();
+  if (pin) bottom();
+};
+divider.onkeydown = e => {
+  if (!['ArrowUp','ArrowDown'].includes(e.key)) return;
+  e.preventDefault();
+  sizeComposer(composer.offsetHeight+(e.key==='ArrowUp'?16:-16),nearBottom());
+  saved.set('composer',String(composer.offsetHeight));
+};
+window.addEventListener('resize',restoreComposerSize);
+$('expand').onclick = () => {
+  const near = nearBottom();
+  $('composer').classList.toggle('expanded');
+  restoreComposerSize();
+  if (near) bottom();
+  $('editor').focus();
+};
+$('quote').onclick = () => {
+  const m = state.room?.entries.at(-1);
+  if (m) panels.quote(m);
+  else toast('会话中还没有可引用的消息');
+};
+document.addEventListener('keydown',e=>{
+  if (!state.me || $('modal').open || e.isComposing) return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase()==='f' && state.room && $('room').offsetWidth) {
+    e.preventDefault();
+    $('find').click();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase()==='k' && state.ready && !$('modal').open) {
+    e.preventDefault();
+    $('app').classList.remove('inRoom');
+    $('filter').focus();
+    $('filter').select();
+  }
+});
+$('account').value = saved.get('last') || '';
+$('remember').checked = !!saved.get('resume');
+if (saved.get('resume')) reconnect();

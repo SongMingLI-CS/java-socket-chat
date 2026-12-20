@@ -3,11 +3,9 @@ package com.chat.server;
 import com.chat.dao.FriendDao;
 import com.chat.protocol.ChatMessage;
 import com.chat.protocol.MessageType;
-import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 
 import java.util.List;
-import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
@@ -25,8 +23,6 @@ public final class PresenceNotifier {
 
     private static final Logger LOGGER = Logger.getLogger(PresenceNotifier.class.getName());
 
-    private static final Gson GSON = new Gson();
-
     private PresenceNotifier() {
     }
 
@@ -37,7 +33,11 @@ public final class PresenceNotifier {
      * @param nickname 用户昵称
      */
     public static void notifyFriendsOnline(String qqId, String nickname) {
-        broadcast(qqId, true, nickname);
+        broadcast(qqId, true, nickname, null);
+    }
+
+    public static void notifyProfileChanged(com.chat.entity.User user) {
+        broadcast(user.getQqId(), true, user.getNickname(), user);
     }
 
     /**
@@ -54,13 +54,13 @@ public final class PresenceNotifier {
             // 该账号仍有其他在线连接（多端登录），不广播下线
             return;
         }
-        broadcast(qqId, false, null);
+        broadcast(qqId, false, null, null);
     }
 
     /**
      * 向该用户的在线好友推送状态通知。
      */
-    private static void broadcast(String qqId, boolean online, String nickname) {
+    private static void broadcast(String qqId, boolean online, String nickname, com.chat.entity.User profile) {
         if (qqId == null) {
             return;
         }
@@ -70,16 +70,21 @@ public final class PresenceNotifier {
         if (nickname != null) {
             payload.addProperty("nickname", nickname);
         }
-        String content = GSON.toJson(payload);
+        if (profile != null) {
+            payload.addProperty("avatarUrl", profile.getAvatarUrl());
+            payload.addProperty("signature", profile.getSignature());
+        }
+        String content = payload.toString();
         SessionManager sessionManager = SessionManager.getInstance();
         List<String> friendIds;
         try {
             friendIds = new FriendDao().findFriendIds(qqId);
         } catch (Exception e) {
-            LOGGER.log(Level.WARNING, "查询好友列表失败，跳过状态广播: " + qqId, e);
+            LOGGER.warning("查询好友列表失败，跳过状态广播");
             return;
         }
         for (String friendId : friendIds) {
+            if (sessionManager.isOnline(qqId) != online) return;
             if (sessionManager.isOnline(friendId)) {
                 ChatMessage notify = ChatMessage.builder()
                         .type(MessageType.STATUS_NOTIFY)

@@ -55,7 +55,7 @@ public final class StaticFileServer {
      */
     public StaticFileServer(int port, String webRoot) throws IOException {
         this.root = Paths.get(webRoot).toAbsolutePath().normalize();
-        this.server = HttpServer.create(new InetSocketAddress(port), 0);
+        this.server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 32);
         server.createContext("/", this::serve);
     }
 
@@ -83,7 +83,13 @@ public final class StaticFileServer {
                 return;
             }
 
-            byte[] bytes = readFromFileSystem(relative);
+            if (!relative.matches("index[.]html|runtime[.]js|(?:js|css|assets)/[a-zA-Z0-9_-]+[.](?:js|css|svg|woff2|webp|png)")) {
+                exchange.sendResponseHeaders(404, -1);
+                return;
+            }
+            byte[] bytes = relative.equals("runtime.js") ?
+                    ("globalThis.CHAT_WS_PORT=" + com.chat.config.ProjectConfig.webSocketPort() + ";")
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8) : readFromFileSystem(relative);
             if (bytes == null) {
                 bytes = readFromClasspath(relative);
             }
@@ -93,8 +99,13 @@ public final class StaticFileServer {
             }
 
             exchange.getResponseHeaders().set("Content-Type", contentType(relative));
-            // 静态资源体积小、变更以发布为粒度，允许短时间缓存以减少重复请求
-            exchange.getResponseHeaders().set("Cache-Control", "public, max-age=60");
+            // 避免浏览器继续加载旧版协议脚本。
+            exchange.getResponseHeaders().set("Cache-Control", "no-store");
+            exchange.getResponseHeaders().set("Referrer-Policy", "no-referrer");
+            exchange.getResponseHeaders().set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; "
+                    + "connect-src 'self' ws://127.0.0.1:" + com.chat.config.ProjectConfig.webSocketPort()
+                    + " ws://localhost:" + com.chat.config.ProjectConfig.webSocketPort()
+                    + "; frame-ancestors 'none'; style-src 'self' 'unsafe-inline'; base-uri 'none'; object-src 'none'; form-action 'self'");
             exchange.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
             if ("HEAD".equalsIgnoreCase(method)) {
                 exchange.sendResponseHeaders(200, -1);
@@ -125,7 +136,7 @@ public final class StaticFileServer {
     private byte[] readFromFileSystem(String relative) {
         try {
             Path file = root.resolve(relative).normalize();
-            if (!file.startsWith(root) || !Files.isRegularFile(file)) {
+            if (!file.startsWith(root) || !Files.isRegularFile(file) || !file.toRealPath().startsWith(root.toRealPath())) {
                 return null;
             }
             return Files.readAllBytes(file);
@@ -155,6 +166,14 @@ public final class StaticFileServer {
     /**
      * 启动服务器。
      */
+    public void requireResources() throws IOException {
+        for (String item : java.util.List.of("index.html", "css/style.css", "js/app.js", "js/view.js",
+                "js/model.js", "js/panels.js", "assets/mark.svg", "assets/sky.svg")) {
+            if (readFromFileSystem(item) == null && readFromClasspath(item) == null)
+                throw new IOException("missing web asset");
+        }
+    }
+
     public void start() {
         server.start();
     }

@@ -3,6 +3,8 @@ package com.chat.server.handler;
 import com.chat.dao.ChatGroupDao;
 import com.chat.entity.ChatGroup;
 import com.chat.protocol.ChatMessage;
+import com.chat.protocol.Json;
+import com.chat.util.Validator;
 import com.chat.protocol.MessageType;
 import com.chat.server.ChannelContext;
 import com.chat.server.Reply;
@@ -41,6 +43,9 @@ public class GroupListHandler implements MessageProcessor {
             return;
         }
 
+        JsonObject request = Json.parseObject(message.getContentAsString());
+        String key = Validator.checkClientMsgId(Json.readString(request, "creationKey", null));
+        Long created = key == null ? null : chatGroupDao.createdGroupId(me, key);
         List<ChatGroup> groups = chatGroupDao.findGroupsOf(me);
         JsonArray array = new JsonArray();
         for (ChatGroup group : groups) {
@@ -55,6 +60,9 @@ public class GroupListHandler implements MessageProcessor {
 
         JsonObject payload = new JsonObject();
         payload.add("groups", array);
+        if (created != null && groups.stream().anyMatch(g -> me.equals(g.getOwnerId()) && created.equals(g.getGroupId()))) {
+            payload.addProperty("createdGroupId", created);
+        }
         Reply.success(context, MessageType.GROUP_LIST_RESP, me, payload);
     }
 }

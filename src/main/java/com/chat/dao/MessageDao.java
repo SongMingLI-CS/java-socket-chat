@@ -1,403 +1,381 @@
 package com.chat.dao;
 
+import com.chat.db.Store;
 import com.chat.entity.Conversation;
 import com.chat.entity.Message;
-import com.chat.util.DBUtil;
-
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.SQLException;
-import java.sql.Statement;
-import java.sql.Timestamp;
+import com.chat.util.ErrorCode;
+import com.chat.util.ValidationException;
+import com.chat.util.Validator;
+import java.nio.charset.StandardCharsets;
+import java.sql.*;
 import java.time.LocalDateTime;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
-import java.util.logging.Level;
-import java.util.logging.Logger;
+import java.util.*;
 
-/**
- * 聊天记录数据访问对象（MessageDao）。
- *
- * <p>围绕 {@code messages} 表提供「写入 / 游标分页读取 / 已读标记 / 会话聚合」四类能力。
- * 这是把「页面看起来能聊天」升级为「刷新后记录仍在」的关键一环。</p>
- *
- * <h2>为什么历史查询用游标（{@code beforeMsgId}）而不是 {@code OFFSET}？</h2>
- * <p>{@code LIMIT 30 OFFSET 10000} 需要扫描并丢弃前 10000 行，翻深页时代价线性增长；
- * 而 {@code WHERE msg_id < ? ORDER BY msg_id DESC LIMIT 30} 可沿主键索引直接定位起点，
- * 代价恒定，且不会因期间有新消息插入而出现重复或漏行。</p>
- *
- * <h2>幂等写入</h2>
- * <p>{@link #save(Message)} 使用
- * {@code ON DUPLICATE KEY UPDATE msg_id = LAST_INSERT_ID(msg_id)} 配合
- * {@code uk_client_msg} 唯一键：同一 {@code clientMsgId} 重发时不新增行，
- * 而是返回既有行主键，从而在「客户端自动重试」场景下保证恰好入库一次。</p>
- *
- * @author java-socket-chat
- * @since 1.3.0
- */
-public class MessageDao {
+import static com.chat.db.Store.*;
 
-    private static final Logger LOGGER = Logger.getLogger(MessageDao.class.getName());
-
-    /** 单次历史查询允许返回的最大条数，防止客户端传入超大 limit 拖垮数据库。 */
+/** Message IDs order commits within one conversation, not across conversations. */
+public final class MessageDao {
     public static final int MAX_PAGE_SIZE = 100;
-
-    /** 默认每页条数。 */
     public static final int DEFAULT_PAGE_SIZE = 30;
+    private static final String FIELDS = "msg_id,from_id,to_id,content,client_msg_id,msg_type,send_time,is_read";
+    private static final String ONLY_COLD =
+            " AND NOT EXISTS (SELECT 1 FROM messages hot WHERE hot.msg_id=m.msg_id)";
 
-    /**
-     * 保存一条聊天记录，返回数据库分配的消息 ID。
-     *
-     * @param message 消息实体（{@code fromId}/{@code toId}/{@code content} 必填）
-     * @return 落库后的 {@code msg_id}；失败返回 {@code -1}
-     */
-    public long save(Message message) {
-        String sql = "INSERT INTO messages "
-                + "(from_id, to_id, content, client_msg_id, msg_type, send_time, is_read) "
-                + "VALUES (?, ?, ?, ?, ?, ?, ?) "
-                + "ON DUPLICATE KEY UPDATE msg_id = LAST_INSERT_ID(msg_id)";
-        LocalDateTime sendTime = message.getSendTime() != null ? message.getSendTime() : LocalDateTime.now();
-        try (Connection conn = DBUtil.getConnection()) {
-            try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                ps.setString(1, message.getFromId());
-                ps.setString(2, message.getToId());
-                ps.setString(3, message.getContent());
-                ps.setString(4, message.getClientMsgId());
-                ps.setString(5, message.getMsgType() == null ? Message.TYPE_PRIVATE : message.getMsgType());
-                ps.setTimestamp(6, Timestamp.valueOf(sendTime));
-                ps.setBoolean(7, message.isRead());
-                ps.executeUpdate();
+    public static final class Receipt {
+        public final Message message;
+        public final boolean created;
+        public final List<String> recipients;
+
+        Receipt(Message message, boolean created, List<String> recipients) {
+            this.message = message;
+            this.created = created;
+            this.recipients = List.copyOf(recipients);
+        }
+    }
+
+    public static final class Page {
+        public final List<Message> items;
+        public final boolean more;
+        public final long firstUnread;
+
+        Page(List<Message> items, boolean more, long firstUnread) {
+            this.firstUnread = firstUnread;
+            this.items = List.copyOf(items);
+            this.more = more;
+        }
+    }
+
+    public static String peer(String value, boolean group) {
+        String id = Validator.requireQqId(value);
+        if (group) {
+            try {
+                long n = Long.parseLong(id);
+                if (n <= 0 || !Long.toString(n).equals(id)) throw new NumberFormatException();
+            } catch (NumberFormatException e) {
+                throw new ValidationException(ErrorCode.VALIDATION_FAILED, "群号格式不正确");
             }
-            try (Statement stmt = conn.createStatement();
-                 ResultSet rs = stmt.executeQuery("SELECT LAST_INSERT_ID()")) {
-                if (rs.next()) {
-                    long id = rs.getLong(1);
-                    message.setMsgId(id);
-                    message.setSendTime(sendTime);
-                    return id;
+        }
+        return id;
+    }
+
+    static void requireMember(Connection c, String me, String group) throws SQLException {
+        if (scalar(c, "SELECT 1 FROM group_members WHERE group_id=? AND qq_id=? FOR SHARE",
+                Long.parseLong(group), me) == null) {
+            throw new ValidationException(ErrorCode.FORBIDDEN, "没有该群的访问权限");
+        }
+    }
+
+    static void guard(Connection c, String key) throws SQLException {
+        update(c, "INSERT INTO conversation_guard(conversation_key) VALUES(?) "
+                + "ON DUPLICATE KEY UPDATE conversation_key=conversation_key", key);
+    }
+
+    /** The sender guard serializes a reused key even if two requests disagree about their destination. */
+    public Receipt submit(Message input) {
+        String me = Validator.requireQqId(input.getFromId());
+        boolean group = input.isGroupMessage();
+        String target = peer(input.getToId(), group);
+        String key = Validator.checkClientMsgId(input.getClientMsgId());
+        String text = Validator.requireMessageContent(input.getContent());
+        String type = group ? Message.TYPE_GROUP : Message.TYPE_PRIVATE;
+        if (key != null && key.isBlank()) throw new ValidationException(ErrorCode.INVALID_REQUEST, "消息编号不能为空");
+
+        return Store.transaction(c -> {
+            String to = target;
+            if (!group) {
+                to = scalar(c, "SELECT qq_id FROM users WHERE qq_id=? FOR SHARE", target);
+                if (to == null) throw new ValidationException(ErrorCode.NOT_FOUND, "接收者不存在");
+                if (me.equals(to)) throw new ValidationException(ErrorCode.VALIDATION_FAILED, "不能给自己发送消息");
+            }
+            // Acquire locks before making a consistent read. The snapshot must include the previous commit.
+            guard(c, "send:" + me);
+            guard(c, group ? "g:" + to : pair(me, to));
+            if (group) requireMember(c, me, to);
+            Message prior = lookup(c, me, key);
+            if (prior != null) {
+                if (!to.equals(prior.getToId()) || !type.equals(prior.getMsgType())
+                        || !text.equals(prior.getContent())) {
+                    throw new ValidationException(ErrorCode.CONFLICT, "该发送编号已用于另一条消息");
+                }
+                return new Receipt(prior, false, List.of());
+            }
+            LocalDateTime now = LocalDateTime.now().withNano(0);
+            update(c, "INSERT INTO messages(from_id,to_id,content,client_msg_id,msg_type,send_time,is_read) "
+                    + "VALUES(?,?,?,?,?,?,0)", me, to, text, key, type, Timestamp.valueOf(now));
+            long id = Long.parseLong(scalar(c, "SELECT LAST_INSERT_ID()"));
+            if (key != null) {
+                update(c, "INSERT INTO message_request(from_id,client_key,msg_id,msg_type,to_id,saved_at) "
+                        + "VALUES(?,?,?,?,?,?)", me, bytes(key), id, type, to, Timestamp.valueOf(now));
+            }
+            List<String> targets = new ArrayList<>();
+            if (group) {
+                try (PreparedStatement p = prepare(c, "SELECT qq_id FROM group_members WHERE group_id=? "
+                        + "AND qq_id<>? FOR SHARE", Long.parseLong(to), me); ResultSet rows = p.executeQuery()) {
+                    while (rows.next()) targets.add(rows.getString(1));
+                }
+            } else targets.add(to);
+            Message stored = new Message(me, to, text);
+            stored.setSendTime(now);
+            stored.setMsgType(type);
+            stored.setClientMsgId(key);
+            stored.setMsgId(id);
+            return new Receipt(stored, true, targets);
+        });
+    }
+
+    private static String pair(String a, String b) {
+        return "p:" + (a.compareTo(b) < 0 ? a + ":" + b : b + ":" + a);
+    }
+
+    public long save(Message input) {
+        Message m = submit(input).message;
+        input.setMsgId(m.getMsgId());
+        input.setSendTime(m.getSendTime());
+        return m.getMsgId();
+    }
+
+    private static byte[] bytes(String s) { return s.getBytes(StandardCharsets.UTF_8); }
+
+    public Message status(String me, String key) {
+        return transaction(c -> {
+            Message found = lookup(c, me, key);
+            if (found != null && found.isGroupMessage()) requireMember(c, me, found.getToId());
+            return found;
+        });
+    }
+
+    private Message lookup(Connection c, String me, String key) throws SQLException {
+        if (key == null) return null;
+        String id = scalar(c, "SELECT msg_id FROM message_request WHERE from_id=? AND client_key=?", me, bytes(key));
+        if (id == null) return null;
+        String sql = "SELECT " + FIELDS + " FROM messages WHERE msg_id=? AND from_id=? UNION ALL SELECT "
+                + FIELDS + " FROM messages_archive WHERE msg_id=? AND from_id=? LIMIT 1";
+        try (PreparedStatement p = prepare(c, sql, id, me, id, me); ResultSet rows = p.executeQuery()) {
+            if (!rows.next() || !key.equals(rows.getString("client_msg_id"))) {
+                throw new SQLException("inconsistent message receipt", "23000");
+            }
+            return map(rows);
+        }
+    }
+
+    public List<Message> findHistory(String me, String target, Long before, int limit) {
+        return page(me, target, false, before, null, limit).items;
+    }
+
+    public Page page(String me, String target, boolean group, Long before, Long after, int limit) {
+        if (before != null && after != null || before != null && before <= 0 || after != null && after < 0) {
+            throw new ValidationException(ErrorCode.VALIDATION_FAILED, "翻页位置无效");
+        }
+        String to = peer(target, group);
+        int size = limit <= 0 ? DEFAULT_PAGE_SIZE : Math.min(limit, MAX_PAGE_SIZE);
+        return transaction(c -> {
+            if (group) requireMember(c, me, to);
+            String scope = group
+                    ? "m.msg_type='GROUP_CHAT' AND m.to_id=? AND EXISTS (SELECT 1 FROM group_members gm "
+                        + "WHERE gm.group_id=? AND gm.qq_id=?)"
+                    : "m.msg_type='PRIVATE_CHAT' AND ((m.from_id=? AND m.to_id=?) OR (m.from_id=? AND m.to_id=?))";
+            String range = after != null ? " AND m.msg_id>?" : before != null ? " AND m.msg_id<?" : "";
+            String order = " ORDER BY msg_id " + (after != null ? "ASC" : "DESC") + " LIMIT " + (size + 1);
+            String sql = "(SELECT " + FIELDS + " FROM messages m WHERE " + scope + range + order
+                    + ") UNION ALL (SELECT " + FIELDS + " FROM messages_archive m WHERE "
+                    + scope + range + ONLY_COLD + order + ")" + order;
+            List<Object> args = new ArrayList<>();
+            for (int i = 0; i < 2; i++) {
+                if (group) Collections.addAll(args, to, Long.parseLong(to), me);
+                else Collections.addAll(args, me, to, to, me);
+                if (!range.isEmpty()) args.add(after == null ? before : after);
+            }
+            List<Message> messages = new ArrayList<>();
+            try (PreparedStatement p = prepare(c, sql, args.toArray()); ResultSet rows = p.executeQuery()) {
+                while (rows.next()) messages.add(map(rows));
+            }
+            boolean more = messages.size() > size;
+            if (more) messages.remove(size);
+            if (after == null) Collections.reverse(messages);
+            // Read the anchor in the same snapshot. A stale/missing conversation list must
+            // never let a freshly opened room skip the older part of its unread range.
+            long firstUnread = 0;
+            if (before == null && after == null && more) {
+                String first = scalar(c, "SELECT MIN(first_id) FROM (" + firstUnseen("messages",group,false)
+                        + " UNION ALL " + firstUnseen("messages_archive",group,true) + ") anchors",
+                        group ? new Object[]{Long.parseLong(to),me,to,me,Long.parseLong(to),me,to,me}
+                              : new Object[]{me,to,me,to});
+                if (first != null) firstUnread = Long.parseLong(first);
+            }
+            return new Page(messages, more, firstUnread);
+        });
+    }
+
+    private static String firstUnseen(String table, boolean group, boolean cold) {
+        String query = "SELECT MIN(m.msg_id) AS first_id FROM " + table + " m ";
+        query += group ? "JOIN group_members gm ON gm.group_id=? AND gm.qq_id=? "
+                + "LEFT JOIN group_read gr ON gr.group_id=gm.group_id AND gr.qq_id=gm.qq_id "
+                + "WHERE m.msg_type='GROUP_CHAT' AND m.to_id=? AND m.from_id<>? "
+                + "AND m.msg_id>COALESCE(gr.last_msg_id,0)"
+                : "WHERE m.msg_type='PRIVATE_CHAT' AND m.to_id=? AND m.from_id=? AND m.is_read=0";
+        return query + (cold ? ONLY_COLD : "");
+    }
+
+    private static Message map(ResultSet r) throws SQLException {
+        Message m = new Message(r.getString("from_id"), r.getString("to_id"), r.getString("content"));
+        m.setMsgId(r.getLong("msg_id"));
+        m.setClientMsgId(r.getString("client_msg_id"));
+        m.setMsgType(r.getString("msg_type"));
+        m.setSendTime(r.getTimestamp("send_time").toLocalDateTime());
+        m.setRead(r.getBoolean("is_read"));
+        return m;
+    }
+
+    public int markRead(String me, String target, long id) { return markRead(me, target, false, id); }
+
+    public int markRead(String me, String target, boolean group, long id) {
+        String to = peer(target, group);
+        return transaction(c -> {
+            if (group) requireMember(c, me, to);
+            String filter = group ? "msg_type='GROUP_CHAT' AND to_id=?"
+                    : "msg_type='PRIVATE_CHAT' AND ((from_id=? AND to_id=?) OR (from_id=? AND to_id=?))";
+            Object[] args = group ? new Object[]{id, to, id, to}
+                    : new Object[]{id, me, to, to, me, id, me, to, to, me};
+            if (id <= 0 || scalar(c, "SELECT 1 FROM messages WHERE msg_id=? AND " + filter
+                    + " UNION ALL SELECT 1 FROM messages_archive WHERE msg_id=? AND " + filter, args) == null) {
+                throw new ValidationException(ErrorCode.VALIDATION_FAILED, "消息位点不属于当前会话");
+            }
+            if (group) {
+                update(c, "INSERT INTO group_read(group_id,qq_id,last_msg_id) VALUES(?,?,0) "
+                        + "ON DUPLICATE KEY UPDATE last_msg_id=last_msg_id", Long.parseLong(to), me);
+                return update(c, "UPDATE group_read SET last_msg_id=? WHERE group_id=? AND qq_id=? "
+                        + "AND last_msg_id<?", id, Long.parseLong(to), me, id);
+            }
+            String filterUnread = " SET is_read=1 WHERE msg_type='PRIVATE_CHAT' "
+                    + "AND to_id=? AND from_id=? AND is_read=0 AND msg_id<=?";
+            int changed = update(c, "UPDATE messages" + filterUnread, me, to, id);
+            // Older installations may have moved unread messages. New archiving never does.
+            if (scalar(c, "SELECT 1 FROM messages_archive WHERE to_id=? AND from_id=? AND msg_id<=? "
+                    + "AND is_read=0 AND msg_type='PRIVATE_CHAT' LIMIT 1", me, to, id) != null) {
+                changed += update(c, "UPDATE messages_archive" + filterUnread, me, to, id);
+            }
+            return changed;
+        });
+    }
+
+    static final class Unread {
+        final Map<String,Integer> bySender = new HashMap<>();
+        long total;
+    }
+
+    // Keep per-contact counts even for muted conversations. Global badges use the visible scope.
+    private static String unseen(String table, boolean cold) {
+        String extra = cold ? ONLY_COLD : "";
+        return "SELECT 0 AS grp,m.from_id AS peer FROM " + table + " m WHERE m.to_id=? "
+                + "AND m.is_read=0 AND m.msg_type='PRIVATE_CHAT'" + extra
+                + " UNION ALL SELECT 1,m.to_id FROM group_members gm JOIN " + table + " m "
+                + "ON m.msg_type='GROUP_CHAT' AND m.to_id=CAST(gm.group_id AS CHAR CHARACTER SET utf8mb4) "
+                + "COLLATE utf8mb4_unicode_ci LEFT JOIN group_read gr ON gr.group_id=gm.group_id "
+                + "AND gr.qq_id=gm.qq_id WHERE gm.qq_id=? AND m.from_id<>? "
+                + "AND m.msg_id>COALESCE(gr.last_msg_id,0)" + extra;
+    }
+
+    static Unread unread(Connection c, String me) throws SQLException {
+        String sql = "WITH pending AS (" + unseen("messages",false) + " UNION ALL "
+                + unseen("messages_archive",true) + "), counts AS (SELECT grp,peer,COUNT(*) AS n "
+                + "FROM pending GROUP BY grp,peer) SELECT s.*,p.hidden,p.muted FROM counts s "
+                + "LEFT JOIN conversation_pref p ON p.user_id=? AND p.is_group=s.grp AND p.peer_id=s.peer";
+        Unread result = new Unread();
+        try (PreparedStatement p = prepare(c, sql, me,me,me,me,me,me,me); ResultSet r = p.executeQuery()) {
+            while (r.next()) {
+                if (!r.getBoolean("grp")) result.bySender.put(r.getString("peer"), r.getInt("n"));
+                if (!r.getBoolean("hidden") && !r.getBoolean("muted")) result.total += r.getLong("n");
+            }
+        }
+        return result;
+    }
+
+    public Map<String, Integer> unreadBySender(String me) {
+        return read(c -> unread(c, me).bySender);
+    }
+
+    public int countUnread(String me, String peer) { return unreadBySender(me).getOrDefault(peer, 0); }
+
+    public int countUnreadTotal(String me) {
+        return read(c -> Math.toIntExact(unread(c, me).total));
+    }
+
+    // Restrict rows before aggregation. No profile, member or unread queries in the result loop.
+    private static String visible(String table, boolean cold) {
+        String extra = cold ? ONLY_COLD : "";
+        return "SELECT 0 AS grp,IF(m.from_id=?,m.to_id,m.from_id) AS peer,m.msg_id,"
+                + "(m.to_id=? AND m.is_read=0) AS unseen FROM " + table + " m WHERE "
+                + "m.msg_type='PRIVATE_CHAT' AND (m.from_id=? OR m.to_id=?)" + extra
+                + " UNION ALL SELECT 1,m.to_id,m.msg_id,(m.from_id<>? AND m.msg_id>COALESCE(gr.last_msg_id,0)) "
+                + "FROM group_members gm JOIN " + table + " m ON m.msg_type='GROUP_CHAT' "
+                + "AND m.to_id=CAST(gm.group_id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci "
+                + "LEFT JOIN group_read gr ON gr.group_id=gm.group_id AND gr.qq_id=gm.qq_id WHERE gm.qq_id=?" + extra;
+    }
+
+    public List<Conversation> findConversations(String me) {
+        String sql = "WITH visible AS (" + visible("messages", false) + " UNION ALL "
+                + visible("messages_archive", true) + "), summaries AS (SELECT grp,peer,MAX(msg_id) AS last_id,"
+                + "SUM(unseen) AS unread,MIN(IF(unseen,msg_id,NULL)) AS first_unread FROM visible GROUP BY grp,peer) "
+                + "SELECT s.*,COALESCE(h.from_id,a.from_id) AS author,COALESCE(h.content,a.content) AS body,"
+                + "COALESCE(h.send_time,a.send_time) AS sent,COALESCE(u.nickname,g.name,s.peer) AS title,"
+                + "u.avatar_url,p.pinned,p.hidden,p.muted,au.nickname AS author_name FROM summaries s "
+                + "LEFT JOIN messages h ON h.msg_id=s.last_id LEFT JOIN messages_archive a ON a.msg_id=s.last_id "
+                + "LEFT JOIN users u ON s.grp=0 AND u.qq_id=s.peer LEFT JOIN chat_groups g ON s.grp=1 "
+                + "AND CAST(g.group_id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_unicode_ci=s.peer "
+                + "LEFT JOIN users au ON au.qq_id=COALESCE(h.from_id,a.from_id) "
+                + "LEFT JOIN conversation_pref p ON p.user_id=? AND p.is_group=s.grp AND p.peer_id=s.peer "
+                + "ORDER BY COALESCE(p.pinned,0) DESC,s.last_id DESC";
+        return read(c -> {
+            List<Conversation> result = new ArrayList<>();
+            try (PreparedStatement p = prepare(c, sql, Collections.nCopies(13, me).toArray());
+                 ResultSet r = p.executeQuery()) {
+                while (r.next()) {
+                    Conversation v = new Conversation();
+                    v.setPeerId(r.getString("peer"));
+                    v.setPeerName(r.getString("title"));
+                    v.setAvatarUrl(r.getString("avatar_url"));
+                    v.setGroup(r.getBoolean("grp"));
+                    v.setLastMsgId(r.getLong("last_id"));
+                    v.setLastFromMe(me.equals(r.getString("author")));
+                    v.setLastAuthor(r.getString("author_name"));
+                    v.setLastContent(r.getString("body"));
+                    v.setLastTime(r.getTimestamp("sent").toLocalDateTime());
+                    v.setUnreadCount(r.getInt("unread"));
+                    v.setFirstUnreadId(r.getLong("first_unread"));
+                    v.setPinned(r.getBoolean("pinned"));
+                    v.setHidden(r.getBoolean("hidden"));
+                    v.setMuted(r.getBoolean("muted"));
+                    result.add(v);
                 }
             }
-            return -1L;
-        } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "保存聊天记录失败: " + message, e);
-            return -1L;
-        }
+            return result;
+        });
     }
 
-    /**
-     * 查询两个用户之间的历史消息（游标分页，返回结果按时间升序）。
-     *
-     * @param userId      当前用户 QQ 号
-     * @param peerId      对端 QQ 号
-     * @param beforeMsgId 只取 {@code msg_id < beforeMsgId} 的记录；{@code null} 表示取最新一页
-     * @param limit       本页条数，会被限制在 {@code [1, MAX_PAGE_SIZE]}
-     * @return 按发送时间升序排列的消息列表（可能为空）
-     */
-    public List<Message> findHistory(String userId, String peerId, Long beforeMsgId, int limit) {
-        int pageSize = clampLimit(limit);
-        String sql = "SELECT msg_id, from_id, to_id, content, client_msg_id, msg_type, send_time, is_read "
-                + "FROM messages "
-                + "WHERE ((from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)) "
-                + (beforeMsgId != null ? "AND msg_id < ? " : "")
-                + "ORDER BY msg_id DESC LIMIT ?";
-        List<Message> messages = new ArrayList<>();
-        try (Connection conn = DBUtil.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            int index = 1;
-            ps.setString(index++, userId);
-            ps.setString(index++, peerId);
-            ps.setString(index++, peerId);
-            ps.setString(index++, userId);
-            if (beforeMsgId != null) {
-                ps.setLong(index++, beforeMsgId);
-            }
-            ps.setInt(index, pageSize);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    messages.add(mapRow(rs));
-                }
-            }
-        } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "查询历史消息失败: " + userId + " <-> " + peerId, e);
-        }
-        // 上面按 msg_id 倒序取「最近 N 条」，返回给前端时翻转为升序，便于直接追加渲染
-        Collections.reverse(messages);
-        return messages;
-    }
+    public long countAll() { return read(c -> Long.parseLong(scalar(c, "SELECT COUNT(*) FROM messages"))); }
 
-    /**
-     * 把页大小收敛到合法区间。
-     *
-     * @param limit 请求的页大小
-     * @return 合法页大小
-     */
-    private static int clampLimit(int limit) {
-        if (limit <= 0) {
-            return DEFAULT_PAGE_SIZE;
-        }
-        return Math.min(limit, MAX_PAGE_SIZE);
-    }
-
-    /**
-     * 将结果集当前行映射为 {@link Message}。
-     */
-    private Message mapRow(ResultSet rs) throws SQLException {
-        Message message = new Message();
-        message.setMsgId(rs.getLong("msg_id"));
-        message.setFromId(rs.getString("from_id"));
-        message.setToId(rs.getString("to_id"));
-        message.setContent(rs.getString("content"));
-        message.setClientMsgId(rs.getString("client_msg_id"));
-        message.setMsgType(rs.getString("msg_type"));
-        Timestamp sendTime = rs.getTimestamp("send_time");
-        if (sendTime != null) {
-            message.setSendTime(sendTime.toLocalDateTime());
-        }
-        message.setRead(rs.getBoolean("is_read"));
-        return message;
-    }
-
-    /* ==================== 已读与未读 ==================== */
-
-    /**
-     * 把某人发给我、且 {@code msg_id <= upToMsgId} 的消息标记为已读。
-     *
-     * @param userId    当前用户（接收方）
-     * @param peerId    对端（发送方）
-     * @param upToMsgId 已读到的最大消息 ID
-     * @return 受影响行数
-     */
-    public int markRead(String userId, String peerId, long upToMsgId) {
-        String sql = "UPDATE messages SET is_read = 1 "
-                + "WHERE to_id = ? AND from_id = ? AND is_read = 0 AND msg_id <= ?";
-        try (Connection conn = DBUtil.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, userId);
-            ps.setString(2, peerId);
-            ps.setLong(3, upToMsgId);
-            return ps.executeUpdate();
-        } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "标记消息已读失败: " + peerId, e);
-            return 0;
-        }
-    }
-
-    /**
-     * 统计某人对我的未读消息数。
-     *
-     * @param userId 当前用户
-     * @param peerId 对端
-     * @return 未读条数
-     */
-    public int countUnread(String userId, String peerId) {
-        String sql = "SELECT COUNT(*) AS c FROM messages WHERE to_id = ? AND from_id = ? AND is_read = 0";
-        try (Connection conn = DBUtil.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, userId);
-            ps.setString(2, peerId);
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? rs.getInt("c") : 0;
-            }
-        } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "统计未读数失败: " + peerId, e);
-            return 0;
-        }
-    }
-
-    /**
-     * 统计我的全部未读消息数（用于底部导航角标）。
-     *
-     * @param userId 当前用户
-     * @return 未读总条数
-     */
-    public int countUnreadTotal(String userId) {
-        String sql = "SELECT COUNT(*) AS c FROM messages WHERE to_id = ? AND is_read = 0";
-        try (Connection conn = DBUtil.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, userId);
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? rs.getInt("c") : 0;
-            }
-        } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "统计总未读数失败: " + userId, e);
-            return 0;
-        }
-    }
-
-    /**
-     * 聚合出当前用户的会话列表（每个对端取最后一条消息 + 未读数）。
-     *
-     * @param userId 当前用户
-     * @return 会话列表（未排序，由调用方结合置顶状态排序）
-     */
-    public List<Conversation> findConversations(String userId) {
-        String sql = "SELECT t.peer AS peer_id, t.last_id AS last_id, "
-                + "       m.from_id AS from_id, m.content AS content, m.msg_type AS msg_type, "
-                + "       m.send_time AS send_time, "
-                + "       (SELECT COUNT(*) FROM messages u "
-                + "         WHERE u.to_id = ? AND u.from_id = t.peer AND u.is_read = 0) AS unread "
-                + "FROM (SELECT MAX(msg_id) AS last_id, "
-                + "             IF(from_id = ?, to_id, from_id) AS peer "
-                + "      FROM messages "
-                + "      WHERE from_id = ? OR to_id = ? "
-                + "      GROUP BY peer) t "
-                + "JOIN messages m ON m.msg_id = t.last_id";
-        List<Conversation> conversations = new ArrayList<>();
-        try (Connection conn = DBUtil.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, userId);
-            ps.setString(2, userId);
-            ps.setString(3, userId);
-            ps.setString(4, userId);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    Conversation conversation = new Conversation();
-                    conversation.setPeerId(rs.getString("peer_id"));
-                    conversation.setLastMsgId(rs.getLong("last_id"));
-                    conversation.setLastFromMe(userId.equals(rs.getString("from_id")));
-                    conversation.setLastContent(rs.getString("content"));
-                    conversation.setUnreadCount(rs.getInt("unread"));
-                    conversation.setGroup(Message.TYPE_GROUP.equals(rs.getString("msg_type")));
-                    Timestamp sendTime = rs.getTimestamp("send_time");
-                    if (sendTime != null) {
-                        conversation.setLastTime(sendTime.toLocalDateTime());
-                    }
-                    conversations.add(conversation);
-                }
-            }
-        } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "聚合会话列表失败: " + userId, e);
-        }
-        return conversations;
-    }
-
-    /**
-     * 统计表中消息总数（供健康检查与运维观测使用）。
-     *
-     * @return 消息总数
-     */
-    public long countAll() {
-        String sql = "SELECT COUNT(*) AS c FROM messages";
-        try (Connection conn = DBUtil.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql);
-             ResultSet rs = ps.executeQuery()) {
-            return rs.next() ? rs.getLong("c") : 0L;
-        } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "统计消息总数失败", e);
-            return 0L;
-        }
-    }
-
-    /* ==================== 群聊历史 ==================== */
-
-    /**
-     * 查询群聊历史消息（游标分页，返回结果按时间升序）。
-     *
-     * @param groupId     群号
-     * @param beforeMsgId 游标；{@code null} 表示取最新一页
-     * @param limit       本页条数
-     * @return 消息列表
-     */
-    public List<Message> findGroupHistory(long groupId, Long beforeMsgId, int limit) {
-        int pageSize = clampLimit(limit);
-        String sql = "SELECT msg_id, from_id, to_id, content, client_msg_id, msg_type, send_time, is_read "
-                + "FROM messages WHERE to_id = ? AND msg_type = ? "
-                + (beforeMsgId != null ? "AND msg_id < ? " : "")
-                + "ORDER BY msg_id DESC LIMIT ?";
-        List<Message> messages = new ArrayList<>();
-        try (Connection conn = DBUtil.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            int index = 1;
-            ps.setString(index++, String.valueOf(groupId));
-            ps.setString(index++, Message.TYPE_GROUP);
-            if (beforeMsgId != null) {
-                ps.setLong(index++, beforeMsgId);
-            }
-            ps.setInt(index, pageSize);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    messages.add(mapRow(rs));
-                }
-            }
-        } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "查询群历史消息失败: groupId=" + groupId, e);
-        }
-        Collections.reverse(messages);
-        return messages;
-    }
-
-    /* ==================== 冷数据归档 ==================== */
-
-    /**
-     * 把「已读且较早」的消息批量搬入归档表并从主表删除。
-     *
-     * <p>三步在同一事务内完成：先按条件选出本批 {@code msg_id} 区间，
-     * 再 {@code INSERT IGNORE ... SELECT} 写入归档表，最后按同一区间删除主表行。
-     * 由于插入与删除使用完全相同的区间条件，不存在「已插入归档但主表未删」
-     * 或「主表已删但归档未插入」的数据丢失窗口；失败则整体回滚。</p>
-     *
-     * @param olderThan  归档早于该时间的消息
-     * @param batchLimit 单批最大条数（1..5000），避免一次锁住过多行
-     * @return 实际归档（并从主表删除）的条数
-     */
+    /** Lock exact eligible IDs. Conflicting copies abort the entire batch and keep the hot rows. */
     public int archiveReadMessages(LocalDateTime olderThan, int batchLimit) {
         int limit = Math.max(1, Math.min(batchLimit, 5000));
-        try (Connection conn = DBUtil.getConnection()) {
-            boolean originalAutoCommit = conn.getAutoCommit();
-            conn.setAutoCommit(false);
-            try {
-                List<Long> ids = new ArrayList<>();
-                try (PreparedStatement ps = conn.prepareStatement(
-                        "SELECT msg_id FROM messages WHERE is_read = 1 AND send_time < ? "
-                                + "ORDER BY msg_id LIMIT ?")) {
-                    ps.setTimestamp(1, Timestamp.valueOf(olderThan));
-                    ps.setInt(2, limit);
-                    try (ResultSet rs = ps.executeQuery()) {
-                        while (rs.next()) {
-                            ids.add(rs.getLong("msg_id"));
-                        }
-                    }
-                }
-                if (ids.isEmpty()) {
-                    conn.commit();
-                    return 0;
-                }
-                long minId = Collections.min(ids);
-                long maxId = Collections.max(ids);
-                try (PreparedStatement insert = conn.prepareStatement(
-                        "INSERT IGNORE INTO messages_archive "
-                                + "(msg_id, from_id, to_id, content, client_msg_id, msg_type, send_time, is_read) "
-                                + "SELECT msg_id, from_id, to_id, content, client_msg_id, msg_type, send_time, is_read "
-                                + "FROM messages WHERE msg_id BETWEEN ? AND ? AND is_read = 1 AND send_time < ?")) {
-                    insert.setLong(1, minId);
-                    insert.setLong(2, maxId);
-                    insert.setTimestamp(3, Timestamp.valueOf(olderThan));
-                    insert.executeUpdate();
-                }
-                int deleted;
-                try (PreparedStatement delete = conn.prepareStatement(
-                        "DELETE FROM messages WHERE msg_id BETWEEN ? AND ? AND is_read = 1 AND send_time < ?")) {
-                    delete.setLong(1, minId);
-                    delete.setLong(2, maxId);
-                    delete.setTimestamp(3, Timestamp.valueOf(olderThan));
-                    deleted = delete.executeUpdate();
-                }
-                conn.commit();
-                return deleted;
-            } catch (SQLException e) {
-                conn.rollback();
-                LOGGER.log(Level.WARNING, "归档聊天记录失败，已回滚本批", e);
-                return 0;
-            } finally {
-                // 归还连接前恢复自动提交，避免污染池中连接的会话状态
-                conn.setAutoCommit(originalAutoCommit);
+        return transaction(c -> {
+            List<Long> ids = new ArrayList<>();
+            try (PreparedStatement p = prepare(c, "SELECT msg_id FROM messages WHERE is_read=1 "
+                    + "AND msg_type='PRIVATE_CHAT' AND send_time<? ORDER BY msg_id LIMIT ? FOR UPDATE",
+                    Timestamp.valueOf(olderThan), limit); ResultSet r = p.executeQuery()) {
+                while (r.next()) ids.add(r.getLong(1));
             }
-        } catch (SQLException e) {
-            LOGGER.log(Level.WARNING, "归档聊天记录失败（获取连接或复位事务）", e);
-            return 0;
-        }
+            if (ids.isEmpty()) return 0;
+            String selection = "m.msg_id IN (" + String.join(",", Collections.nCopies(ids.size(), "?")) + ")";
+            update(c, "INSERT INTO messages_archive(" + FIELDS + ") SELECT " + FIELDS + " FROM messages m WHERE "
+                    + selection + " ON DUPLICATE KEY UPDATE msg_id=messages_archive.msg_id", ids.toArray());
+            String matching = "a.msg_id=m.msg_id AND BINARY a.from_id=BINARY m.from_id "
+                    + "AND BINARY a.to_id=BINARY m.to_id AND BINARY a.content=BINARY m.content "
+                    + "AND (BINARY a.client_msg_id <=> BINARY m.client_msg_id) AND BINARY a.msg_type=BINARY m.msg_type "
+                    + "AND a.send_time=m.send_time AND a.is_read=m.is_read";
+            int removed = update(c, "DELETE m FROM messages m JOIN messages_archive a ON " + matching
+                    + " WHERE " + selection, ids.toArray());
+            if (removed != ids.size()) throw new SQLException("archive reconciliation failed", "23000");
+            return removed;
+        });
     }
 }
-

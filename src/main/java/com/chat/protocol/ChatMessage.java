@@ -268,16 +268,7 @@ public class ChatMessage implements Serializable {
 
     @Override
     public String toString() {
-        return "ChatMessage{"
-                + "type=" + type
-                + ", senderId='" + senderId + '\''
-                + ", receiverId='" + receiverId + '\''
-                + ", content=" + content
-                + ", timestamp=" + timestamp
-                + ", status=" + status
-                + ", msgId=" + msgId
-                + ", clientMsgId='" + clientMsgId + '\''
-                + '}';
+        return "ChatMessage{type=" + type + ", msgId=" + msgId + ", status=" + status + "}";
     }
 
     @Override

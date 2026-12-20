@@ -106,6 +106,9 @@ public final class Json {
         if (element == null || element.isJsonNull()) {
             return defaultValue;
         }
+        if (!element.isJsonPrimitive() || !element.getAsJsonPrimitive().isString()) {
+            throw new IllegalArgumentException("expected text");
+        }
         String value = element.getAsString();
         return value == null || value.isEmpty() ? defaultValue : value;
     }
@@ -126,11 +129,10 @@ public final class Json {
         if (element == null || element.isJsonNull()) {
             return defaultValue;
         }
-        try {
-            return element.getAsLong();
-        } catch (NumberFormatException | UnsupportedOperationException e) {
-            return defaultValue;
+        if (!element.isJsonPrimitive() || !element.getAsString().matches("-?[0-9]{1,19}")) {
+            throw new IllegalArgumentException("expected an integer");
         }
+        return Long.valueOf(element.getAsString());
     }
 
     /**
@@ -149,11 +151,10 @@ public final class Json {
         if (element == null || element.isJsonNull()) {
             return defaultValue;
         }
-        try {
-            return element.getAsBoolean();
-        } catch (UnsupportedOperationException e) {
-            return defaultValue;
+        if (!element.isJsonPrimitive() || !element.getAsJsonPrimitive().isBoolean()) {
+            throw new IllegalArgumentException("expected a boolean");
         }
+        return element.getAsBoolean();
     }
 
     /**

@@ -104,6 +104,11 @@ public enum MessageType {
     MSG_READ_RESP(761, "已读上报响应"),
 
     /** 消息落库回执：服务器 -&gt; 发送者，回传 {@code clientMsgId} 与数据库生成的 {@code msgId}。 */
+    MSG_STATUS_REQ(763, "提交结果查询"),
+    MSG_STATUS_RESP(764, "提交结果查询响应"),
+    GROUP_MEMBERS_REQ(774, "查看群成员"),
+    GROUP_MEMBERS_RESP(775, "群成员列表"),
+
     MSG_ACK(762, "消息回执"),
 
     /* ==================== 会话列表 ==================== */

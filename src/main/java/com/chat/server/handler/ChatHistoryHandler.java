@@ -1,131 +1,64 @@
 package com.chat.server.handler;
 
-import com.chat.dao.MessageDao;
-import com.chat.entity.Message;
-import com.chat.protocol.ChatMessage;
-import com.chat.protocol.Json;
-import com.chat.protocol.MessageType;
-import com.chat.server.ChannelContext;
-import com.chat.server.Reply;
-import com.chat.server.SessionManager;
+import com.chat.dao.*;
+import com.chat.entity.*;
+import com.chat.protocol.*;
+import com.chat.server.*;
 import com.chat.server.annotation.MessageHandler;
-import com.chat.util.ErrorCode;
+import com.chat.util.*;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import java.util.*;
 
-import java.time.LocalDateTime;
-import java.time.ZoneId;
-import java.util.List;
-
-/**
- * 历史消息处理器（ChatHistoryHandler）。
- *
- * <p>处理 {@code CHAT_HISTORY_REQ}：按<b>游标分页</b>返回会话历史。
- * 请求载荷：</p>
- * <pre>{@code
- * { "peerId": "10002", "beforeMsgId": 123, "limit": 30 }
- * }</pre>
- * <p>{@code beforeMsgId} 为空表示取最新一页；客户端向上滚动时把当前最早一条
- * 的 {@code msgId} 作为下一次的游标，即可实现「无限上翻历史」而不需要
- * {@code OFFSET}（深分页不退化，见 {@link MessageDao#findHistory}）。</p>
- *
- * <p>群聊历史通过 {@code group: true} 区分：此时 {@code peerId} 是群号，
- * 走 {@link MessageDao#findGroupHistory}。</p>
- *
- * @author java-socket-chat
- * @since 1.3.0
- */
 @MessageHandler(type = MessageType.CHAT_HISTORY_REQ)
-public class ChatHistoryHandler implements MessageProcessor {
-
-    /** 一次最多返回多少条，防止客户端用超大 limit 拖垮数据库。 */
-    private static final int MAX_LIMIT = 100;
-
-    private final MessageDao messageDao = new MessageDao();
-
+public final class ChatHistoryHandler implements MessageProcessor {
     @Override
-    public void handle(ChatMessage message, SessionManager sessionManager) {
-        ChannelContext context = ChannelContext.current();
-        if (context == null) {
-            return;
-        }
-        String me = context.getCurrentUserId();
-        if (me == null) {
-            Reply.failure(context, MessageType.CHAT_HISTORY_RESP, null, ErrorCode.UNAUTHENTICATED, null);
-            return;
-        }
-
-        JsonObject request = Json.parseObject(message.getContentAsString());
-        String peerId = Json.readString(request, "peerId", null);
-        if (peerId == null || peerId.trim().isEmpty()) {
-            Reply.failure(context, MessageType.CHAT_HISTORY_RESP, me,
-                    ErrorCode.VALIDATION_FAILED, "缺少会话对象");
-            return;
-        }
-        peerId = peerId.trim();
-        Long beforeMsgId = Json.readLong(request, "beforeMsgId", null);
-        Integer limitRaw = Json.readLong(request, "limit", null) == null
-                ? null : Json.readLong(request, "limit", null).intValue();
-        int limit = limitRaw == null ? MessageDao.DEFAULT_PAGE_SIZE : Math.min(limitRaw, MAX_LIMIT);
+    public void handle(ChatMessage frame, SessionManager sessions) {
+        ChannelContext c = ChannelContext.current();
+        String me = c.getCurrentUserId();
+        JsonObject request = Json.parseObject(frame.getContentAsString());
         boolean group = Json.readBoolean(request, "group", false);
-
-        List<Message> messages;
-        if (group) {
-            long groupId;
-            try {
-                groupId = Long.parseLong(peerId);
-            } catch (NumberFormatException e) {
-                Reply.failure(context, MessageType.CHAT_HISTORY_RESP, me,
-                        ErrorCode.VALIDATION_FAILED, "群号格式非法");
-                return;
-            }
-            messages = messageDao.findGroupHistory(groupId, beforeMsgId, limit);
-        } else {
-            messages = messageDao.findHistory(me, peerId, beforeMsgId, limit);
-        }
-
-        JsonArray array = new JsonArray();
-        for (Message item : messages) {
-            array.add(toJson(item));
-        }
-        JsonObject payload = new JsonObject();
-        payload.addProperty("peerId", peerId);
-        payload.addProperty("group", group);
-        payload.addProperty("limit", limit);
-        // 本页是否还有更早的消息：取到满页即认为可能还有，客户端据此决定是否继续上翻
-        payload.addProperty("hasMore", messages.size() >= limit);
-        payload.add("messages", array);
-        Reply.success(context, MessageType.CHAT_HISTORY_RESP, me, payload);
+        String peer = MessageDao.peer(Json.readString(request, "peerId", null), group);
+        Long before = cursor(request, "beforeMsgId");
+        Long after = cursor(request, "afterMsgId");
+        Long size = cursor(request, "limit");
+        int limit = size == null || size < 1 ? MessageDao.DEFAULT_PAGE_SIZE :
+                (int) Math.min(MessageDao.MAX_PAGE_SIZE, size);
+        MessageDao.Page page = new MessageDao().page(me, peer, group, before, after, limit);
+        JsonArray messages = new JsonArray();
+        for (Message item : page.items) messages.add(describe(item));
+        JsonObject result = new JsonObject();
+        result.addProperty("peerId", peer);
+        result.addProperty("group", group);
+        result.addProperty("limit", limit);
+        result.addProperty("hasMore", page.more);
+        result.addProperty("firstUnreadId", page.firstUnread);
+        result.addProperty("direction", after == null ? "older" : "newer");
+        result.add("messages", messages);
+        Reply.success(c, MessageType.CHAT_HISTORY_RESP, me, result);
     }
 
-    /**
-     * 消息实体 → JSON（时间统一转毫秒时间戳，前端可直接用 {@code new Date()} 渲染）。
-     *
-     * @param item 消息
-     * @return JSON 对象
-     */
-    private JsonObject toJson(Message item) {
-        JsonObject json = new JsonObject();
-        json.addProperty("msgId", item.getMsgId());
-        json.addProperty("fromId", item.getFromId());
-        json.addProperty("toId", item.getToId());
-        json.addProperty("content", item.getContent());
-        json.addProperty("clientMsgId", item.getClientMsgId());
-        json.addProperty("msgType", item.getMsgType());
-        json.addProperty("read", item.isRead());
-        json.addProperty("timestamp", toEpochMillis(item.getSendTime()));
-        return json;
+    private static Long cursor(JsonObject o, String key) {
+        if (o == null || !o.has(key) || o.get(key).isJsonNull()) return null;
+        Long value = Json.readLong(o, key, null);
+        if (value == null || value < 0) throw new ValidationException(ErrorCode.INVALID_REQUEST, "游标格式错误");
+        return value;
     }
 
-    /**
-     * {@link LocalDateTime} → 毫秒时间戳。
-     *
-     * @param time 本地时间
-     * @return 毫秒时间戳
-     */
-    static long toEpochMillis(LocalDateTime time) {
-        return time == null
-                ? System.currentTimeMillis()
-                : time.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+    static JsonObject describe(Message m) {
+        JsonObject o = new JsonObject();
+        o.addProperty("msgId", m.getMsgId());
+        o.addProperty("fromId", m.getFromId());
+        o.addProperty("toId", m.getToId());
+        o.addProperty("content", m.getContent());
+        o.addProperty("clientMsgId", m.getClientMsgId());
+        o.addProperty("msgType", m.getMsgType());
+        o.addProperty("read", m.isRead());
+        o.addProperty("timestamp", toEpochMillis(m.getSendTime()));
+        return o;
+    }
+
+    static long toEpochMillis(java.time.LocalDateTime time) {
+        return time == null ? 0 : time.atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli();
     }
 }

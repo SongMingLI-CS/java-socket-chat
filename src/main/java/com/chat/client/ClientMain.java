@@ -1,372 +1,193 @@
 package com.chat.client;
 
 import com.chat.config.ProjectConfig;
-import com.chat.protocol.ChatMessage;
-import com.chat.protocol.MessageType;
-import com.google.gson.JsonArray;
-import com.google.gson.JsonObject;
+import com.chat.protocol.*;
+import com.google.gson.*;
+import java.io.*;
+import java.util.*;
+import java.util.concurrent.*;
 
-import java.io.IOException;
-import java.util.Scanner;
-import java.util.concurrent.atomic.AtomicBoolean;
+/** Interactive client for a trusted local server. Pending sends are never silently replayed. */
+public final class ClientMain {
+    private String me;
+    private String authenticating;
+    private final Set<String> pending = new LinkedHashSet<>();
+    private static final String HELP = (System.console() == null
+            ? "register 账号 密码 昵称 | login 账号 密码"
+            : "register 账号 昵称 | login 账号（回车后输入密码）")
+            + " | send 账号 正文 | "
+            + "group 群号 正文 | friends | history 账号 [条数] | ghistory 群号 | status 发送编号 | logout | quit";
 
-/**
- * 控制台聊天客户端（ClientMain）。
- *
- * <p>通过命令行与服务器交互，覆盖注册、登录、私聊、好友列表、历史记录与登出的
- * 完整流程。它使用与浏览器客户端完全相同的服务端协议，因此也是排查协议问题的
- * 好工具。</p>
- *
- * <h2>用法</h2>
- * <pre>
- * register 10001 123456 小明     # 注册账号
- * login 10001 123456             # 登录
- * send 10002 你好                # 给 10002 发私聊
- * friends                        # 拉取好友列表
- * history 10002 20               # 拉取与 10002 的最近 20 条历史
- * logout                         # 登出（作废令牌）
- * quit                           # 退出
- * </pre>
- *
- * <h2>改造点</h2>
- * <ul>
- *     <li><b>心跳</b>：服务端为回收死连接设置了读空闲超时
- *         （{@code chat.server.socket.readTimeoutSeconds}）。客户端若长期不发数据
- *         会被判定掉线，因此本客户端启动后台心跳线程，保证挂机也不掉线；</li>
- *     <li><b>协议构造</b>：登录载荷改用 {@link JsonObject} 构造，
- *         不再手工拼接 JSON 字符串（口令含引号/反斜杠时会导致服务端解析失败）；</li>
- *     <li><b>端口来源</b>：从 {@link ProjectConfig} 读取，避免与配置文件不一致。</li>
- * </ul>
- *
- * @author java-socket-chat
- * @since 1.0.0
- */
-public class ClientMain {
-
-    /** 服务器地址。 */
-    private static final String HOST = ProjectConfig.get("chat.client.host", "127.0.0.1");
-
-    /** 服务器端口（与 chat.server.socket.port 保持一致）。 */
-    private static final int PORT = ProjectConfig.socketPort();
-
-    private static ChatClient client;
-
-    private static volatile String currentUser;
-
-    /** 是否已登录（决定是否继续发送心跳）。 */
-    private static final AtomicBoolean loggedIn = new AtomicBoolean(false);
-
-    /**
-     * 客户端入口。
-     *
-     * @param args 命令行参数（当前未使用）
-     * @throws Exception 连接失败或 IO 异常
-     */
     public static void main(String[] args) throws Exception {
-        client = new ChatClient(HOST, PORT);
-        System.out.println("已连接服务器 " + HOST + ":" + PORT);
-
-        startReceiver();
-        startHeartbeat();
-
-        Scanner scanner = new Scanner(System.in);
-        printHelp();
-        while (true) {
-            System.out.print("> ");
-            String line = scanner.hasNextLine() ? scanner.nextLine().trim() : "";
-            if (line.isEmpty()) {
-                continue;
-            }
-            String[] parts = line.split("\\s+");
-            String cmd = parts[0].toLowerCase();
-            try {
-                if ("register".equals(cmd) && parts.length == 4) {
-                    register(parts[1], parts[2], parts[3]);
-                } else if ("login".equals(cmd) && parts.length == 3) {
-                    login(parts[1], parts[2]);
-                } else if ("send".equals(cmd) && parts.length >= 3) {
-                    send(parts[1], line.substring(line.indexOf(parts[2])));
-                } else if ("friends".equals(cmd)) {
-                    friends();
-                } else if ("history".equals(cmd) && parts.length >= 2) {
-                    history(parts[1], parts.length >= 3 ? parseLimit(parts[2]) : 20);
-                } else if ("logout".equals(cmd)) {
-                    logout();
-                } else if ("quit".equals(cmd) || "exit".equals(cmd)) {
-                    client.close();
-                    System.out.println("已退出");
-                    break;
-                } else {
-                    printHelp();
-                }
-            } catch (IOException e) {
-                System.err.println("发送失败: " + e.getMessage());
-            }
+        try (ChatClient client = new ChatClient(ProjectConfig.get("chat.client.host", "127.0.0.1"),
+                ProjectConfig.socketPort())) {
+            new ClientMain().run(client);
         }
-        scanner.close();
     }
 
-    /**
-     * 解析历史条数参数。
-     *
-     * @param raw 原始参数
-     * @return 合法条数（1..100）
-     */
-    private static int parseLimit(String raw) {
+    private static final class Input {
+        final String line;
+        final char[] password;
+        Input(String line, char[] password) {
+            this.line = line.strip();
+            this.password = password;
+        }
+        void clear() { if (password != null) Arrays.fill(password, '\0'); }
+    }
+
+    // Read credentials on the input thread so the main loop can still receive and send heartbeats.
+    private static void readCommands(BlockingQueue<Input> lines) {
         try {
-            return Math.max(1, Math.min(Integer.parseInt(raw), 100));
-        } catch (NumberFormatException e) {
-            return 20;
-        }
-    }
-
-    /**
-     * 启动后台接收线程，持续打印服务器推送。
-     */
-    private static void startReceiver() {
-        Thread receiver = new Thread(() -> {
-            while (true) {
-                ChatMessage message = client.receive(500);
-                if (message != null) {
-                    handleIncoming(message);
+            Console console = System.console();
+            if (console == null) {
+                try (Scanner scanner = new Scanner(System.in)) {
+                    while (scanner.hasNextLine()) lines.put(new Input(scanner.nextLine(), null));
                 }
-            }
-        }, "console-receiver");
-        receiver.setDaemon(true);
-        receiver.start();
-    }
-
-    /**
-     * 启动心跳线程。
-     *
-     * <p>服务端设置了读空闲超时，客户端必须在超时窗口内持续发数据，
-     * 否则会被判定为死连接并主动断开（表现为「挂机一会儿就掉线」）。</p>
-     */
-    private static void startHeartbeat() {
-        long interval = Math.max(5, ProjectConfig.heartbeatIntervalSeconds()) * 1000L;
-        Thread heartbeat = new Thread(() -> {
-            while (true) {
-                try {
-                    Thread.sleep(interval);
-                    if (client != null && loggedIn.get()) {
-                        try {
-                            client.send(ChatMessage.builder()
-                                    .type(MessageType.HEARTBEAT)
-                                    .content("{}")
-                                    .build());
-                        } catch (IOException e) {
-                            // 连接已断开：接收线程会负责提示，这里无需重复处理
-                        }
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return;
-                }
-            }
-        }, "console-heartbeat");
-        heartbeat.setDaemon(true);
-        heartbeat.start();
-    }
-
-    /**
-     * 发送注册请求。
-     *
-     * @param qqId     QQ 号
-     * @param password 口令
-     * @param nickname 昵称
-     * @throws IOException 写出失败
-     */
-    private static void register(String qqId, String password, String nickname) throws IOException {
-        JsonObject payload = new JsonObject();
-        payload.addProperty("qqId", qqId);
-        payload.addProperty("password", password);
-        payload.addProperty("nickname", nickname);
-        client.send(ChatMessage.builder()
-                .type(MessageType.REGISTER_REQ)
-                .senderId(qqId)
-                .content(payload.toString())
-                .build());
-    }
-
-    /**
-     * 发送登录请求。
-     *
-     * @param qqId     QQ 号
-     * @param password 口令
-     * @throws IOException 写出失败
-     */
-    private static void login(String qqId, String password) throws IOException {
-        currentUser = qqId;
-        JsonObject payload = new JsonObject();
-        payload.addProperty("username", qqId);
-        payload.addProperty("password", password);
-        client.send(ChatMessage.builder()
-                .type(MessageType.LOGIN_REQ)
-                .senderId(qqId)
-                .content(payload.toString())
-                .build());
-    }
-
-    /**
-     * 发送私聊消息。
-     *
-     * @param receiverId 接收者 QQ 号
-     * @param content    正文
-     * @throws IOException 写出失败
-     */
-    private static void send(String receiverId, String content) throws IOException {
-        if (currentUser == null) {
-            System.out.println("请先登录");
-            return;
-        }
-        client.send(ChatMessage.builder()
-                .type(MessageType.PRIVATE_CHAT)
-                .senderId(currentUser)
-                .receiverId(receiverId)
-                .content(content)
-                .clientMsgId(currentUser + "-" + System.nanoTime())
-                .build());
-        System.out.println("已发送给 " + receiverId);
-    }
-
-    /**
-     * 拉取好友列表。
-     *
-     * @throws IOException 写出失败
-     */
-    private static void friends() throws IOException {
-        if (currentUser == null) {
-            System.out.println("请先登录");
-            return;
-        }
-        client.send(ChatMessage.builder()
-                .type(MessageType.FRIEND_LIST_REQ)
-                .senderId(currentUser)
-                .content("{}")
-                .build());
-    }
-
-    /**
-     * 拉取与指定对端的历史消息。
-     *
-     * @param peerId 对端 QQ 号
-     * @param limit  条数
-     * @throws IOException 写出失败
-     */
-    private static void history(String peerId, int limit) throws IOException {
-        if (currentUser == null) {
-            System.out.println("请先登录");
-            return;
-        }
-        JsonObject payload = new JsonObject();
-        payload.addProperty("peerId", peerId);
-        payload.addProperty("limit", limit);
-        client.send(ChatMessage.builder()
-                .type(MessageType.CHAT_HISTORY_REQ)
-                .senderId(currentUser)
-                .content(payload.toString())
-                .build());
-    }
-
-    /**
-     * 主动登出（服务端会作废该账号的全部令牌）。
-     *
-     * @throws IOException 写出失败
-     */
-    private static void logout() throws IOException {
-        if (currentUser == null) {
-            System.out.println("尚未登录");
-            return;
-        }
-        client.send(ChatMessage.builder()
-                .type(MessageType.LOGOUT_REQ)
-                .senderId(currentUser)
-                .content("{}")
-                .build());
-    }
-
-    /**
-     * 处理服务器推送的消息。
-     *
-     * @param message 收到的消息
-     */
-    private static void handleIncoming(ChatMessage message) {
-        MessageType type = message.getType();
-        JsonObject json = com.chat.protocol.Json.parseObject(message.getContentAsString());
-
-        if (type == MessageType.REGISTER_RESP || type == MessageType.LOGIN_RESP) {
-            boolean success = json != null && json.has("success") && json.get("success").getAsBoolean();
-            String label = type == MessageType.REGISTER_RESP ? "注册" : "登录";
-            if (success) {
-                loggedIn.set(true);
-                String nickname = json.has("nickname") && !json.get("nickname").isJsonNull()
-                        ? "，昵称: " + json.get("nickname").getAsString() : "";
-                System.out.println("[系统] " + label + "成功" + nickname);
             } else {
-                String reason = json != null && json.has("message")
-                        ? json.get("message").getAsString() : "未知原因";
-                System.out.println("[系统] " + label + "失败: " + reason);
+                for (String line; (line = console.readLine()) != null;) {
+                    String[] fields = line.strip().split("\\s+", 3);
+                    boolean login = fields[0].equalsIgnoreCase("login");
+                    boolean register = fields[0].equalsIgnoreCase("register");
+                    if (login && fields.length != 2 || register && fields.length != 3) {
+                        System.out.println(HELP);
+                        continue;
+                    }
+                    char[] secret = login || register ? console.readPassword("密码：") : null;
+                    if ((login || register) && secret == null) break;
+                    lines.put(new Input(line, secret));
+                }
             }
-            return;
+            lines.put(new Input("quit", null));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
-
-        if (type == MessageType.LOGOUT_RESP) {
-            loggedIn.set(false);
-            currentUser = null;
-            System.out.println("[系统] 已登出，本地令牌与在线状态均已清除");
-            return;
-        }
-
-        if (type == MessageType.MSG_ACK) {
-            long msgId = json != null && json.has("msgId") ? json.get("msgId").getAsLong() : -1L;
-            System.out.println("[系统] 消息已落库 (msgId=" + msgId + ")");
-            return;
-        }
-
-        if (type == MessageType.PRIVATE_CHAT) {
-            System.out.println("[" + message.getSenderId() + "] " + message.getContentAsString());
-            return;
-        }
-
-        if (type == MessageType.FRIEND_LIST_RESP && json != null) {
-            JsonArray friends = json.has("friends") ? json.getAsJsonArray("friends") : new JsonArray();
-            System.out.println("[系统] 好友列表（" + friends.size() + " 人）:");
-            for (int i = 0; i < friends.size(); i++) {
-                JsonObject friend = friends.get(i).getAsJsonObject();
-                System.out.println("  - " + friend.get("qqId").getAsString()
-                        + "  " + (friend.has("nickname") ? friend.get("nickname").getAsString() : "")
-                        + (friend.has("online") && friend.get("online").getAsBoolean() ? "  [在线]" : "  [离线]"));
-            }
-            return;
-        }
-
-        if (type == MessageType.CHAT_HISTORY_RESP && json != null) {
-            JsonArray messages = json.has("messages") ? json.getAsJsonArray("messages") : new JsonArray();
-            System.out.println("[系统] 历史消息（" + messages.size() + " 条，按时间升序）:");
-            for (int i = 0; i < messages.size(); i++) {
-                JsonObject item = messages.get(i).getAsJsonObject();
-                System.out.println("  " + item.get("fromId").getAsString()
-                        + " → " + item.get("toId").getAsString()
-                        + " : " + item.get("content").getAsString());
-            }
-            return;
-        }
-
-        if (type == MessageType.ERROR) {
-            String code = json != null && json.has("code") ? json.get("code").getAsString() : "ERROR";
-            String text = json != null && json.has("message") ? json.get("message").getAsString() : "";
-            System.out.println("[系统] 错误 " + code + ": " + text);
-            return;
-        }
-
-        System.out.println("[系统] 收到 " + type + " 消息: " + message.getContentAsString());
     }
 
-    /**
-     * 打印命令帮助。
-     */
-    private static void printHelp() {
-        System.out.println("命令: register <qq号> <密码> <昵称> | login <qq号> <密码> | "
-                + "send <接收者qq号> <内容> | friends | history <对端qq号> [条数] | logout | quit");
+    private void run(ChatClient client) throws Exception {
+        BlockingQueue<Input> lines = new ArrayBlockingQueue<>(32);
+        Thread input = new Thread(() -> readCommands(lines), "chat-console");
+        input.setDaemon(true);
+        input.start();
+        System.out.println(HELP);
+        long heartbeat = 0;
+        try {
+            while (client.isRunning() || client.hasMessages()) {
+                ChatMessage frame = client.receive(70);
+                if (frame != null) handle(frame);
+                if (!client.isRunning()) continue;
+                if (me != null && System.nanoTime() >= heartbeat) {
+                    client.send(ChatMessage.builder().type(MessageType.HEARTBEAT).content("{}").build());
+                    heartbeat = System.nanoTime() + TimeUnit.SECONDS.toNanos(ProjectConfig.heartbeatIntervalSeconds());
+                }
+                Input item = lines.poll();
+                if (item == null || item.line.isBlank()) continue;
+                if ("quit".equalsIgnoreCase(item.line)) break;
+                try { command(client, item); }
+                catch (IllegalArgumentException e) { System.out.println(HELP); }
+                finally { item.clear(); }
+            }
+        } finally {
+            input.interrupt();
+            lines.forEach(Input::clear);
+            if (client.endReason() != null) System.out.println(client.endReason());
+            if (!pending.isEmpty()) System.out.println("仍有 " + pending.size() + " 条待核实，请重连查历史");
+        }
+    }
+
+    private void command(ChatClient client, Input item) throws IOException {
+        String[] p = item.line.split("\\s+", 3);
+        String cmd = p[0].toLowerCase(Locale.ROOT);
+        String tag = UUID.randomUUID().toString();
+        ChatMessage.Builder b = ChatMessage.builder().clientMsgId(tag).senderId(me);
+        JsonObject payload = new JsonObject();
+        if (cmd.equals("login") || cmd.equals("register")) {
+            if (me != null || authenticating != null) { System.out.println("请先结束当前登录"); return; }
+            if (p.length < 3 && item.password == null) throw new IllegalArgumentException();
+            if (cmd.equals("register")) {
+                String[] part = item.password != null ? new String[]{new String(item.password), p[2]}
+                        : p[2].split("\\s+", 2);
+                if (part.length != 2) throw new IllegalArgumentException();
+                b.type(MessageType.REGISTER_REQ);
+                payload.addProperty("qqId", p[1]);
+                payload.addProperty("password", part[0]);
+                payload.addProperty("nickname", part[1]);
+            } else {
+                b.type(MessageType.LOGIN_REQ);
+                authenticating = tag;
+                payload.addProperty("username", p[1]);
+                payload.addProperty("password", item.password == null ? p[2] : new String(item.password));
+                payload.addProperty("rememberRequested", false);
+            }
+        } else if (me == null) {
+            System.out.println("请先登录");
+            return;
+        } else if (cmd.equals("friends")) b.type(MessageType.FRIEND_LIST_REQ);
+        else if (cmd.equals("logout")) b.type(MessageType.LOGOUT_REQ);
+        else if ((cmd.equals("send") || cmd.equals("group")) && p.length == 3) {
+            if (pending.size() >= 128) { System.out.println("请先核实未确认消息"); return; }
+            pending.add(tag);
+            client.send(b.type(cmd.equals("send") ? MessageType.PRIVATE_CHAT : MessageType.GROUP_CHAT)
+                    .receiverId(p[1]).content(p[2]).build());
+            System.out.println("等待服务器确认 " + tag);
+            return;
+        } else if (cmd.equals("status") && p.length == 2) {
+            b.type(MessageType.MSG_STATUS_REQ);
+            payload.addProperty("clientMsgId", p[1]);
+        } else if ((cmd.equals("history") || cmd.equals("ghistory")) && p.length >= 2) {
+            b.type(MessageType.CHAT_HISTORY_REQ);
+            payload.addProperty("peerId", p[1]);
+            payload.addProperty("group", cmd.equals("ghistory"));
+            payload.addProperty("limit", p.length == 3 ? Integer.parseInt(p[2]) : 30);
+        } else throw new IllegalArgumentException();
+        client.send(b.content(payload.toString()).build());
+    }
+
+    private void handle(ChatMessage frame) {
+        MessageType type = frame.getType();
+        String tag = frame.getClientMsgId();
+        if (type == MessageType.PRIVATE_CHAT || type == MessageType.GROUP_CHAT) {
+            System.out.println("[" + frame.getSenderId() + "] " + frame.getContentAsString());
+            return;
+        }
+        JsonObject result = Json.parseObject(frame.getContentAsString());
+        if (result == null) return;
+        if (type == MessageType.LOGIN_RESP && Objects.equals(authenticating, tag)) {
+            authenticating = null;
+            me = Json.readBoolean(result, "success", false) ? Json.readString(result, "qqId", null) : null;
+            System.out.println(me == null ? Json.readString(result, "message", "登录失败") : "登录成功 " + me);
+        } else if (type == MessageType.REGISTER_RESP) {
+            System.out.println(Json.readBoolean(result, "success", false) ? "注册成功，请登录" :
+                    Json.readString(result, "message", "注册失败"));
+        } else if (type == MessageType.MSG_ACK && pending.remove(Json.readString(result, "clientMsgId", null))) {
+            System.out.println("已保存 #" + result.get("msgId"));
+        } else if (type == MessageType.MSG_STATUS_RESP && !Json.readBoolean(result, "success", false)) {
+            System.out.println("未能核实，" + Json.readString(result, "message", "请稍后重试"));
+        } else if (type == MessageType.MSG_STATUS_RESP) {
+            if (Json.readBoolean(result, "found", false)) {
+                pending.remove(Json.readString(result, "clientMsgId", null));
+                System.out.println("已保存 #" + result.getAsJsonObject("message").get("msgId"));
+            } else System.out.println("暂未查到保存记录");
+        } else if (type == MessageType.LOGOUT_RESP) {
+            me = null;
+            System.out.println("complete".equals(Json.readString(result, "revocation", "")) ?
+                    "已退出，登录凭据已撤销" : "已退出，撤销结果待确认");
+        } else if (type == MessageType.ERROR) {
+            if (Objects.equals(tag, authenticating)) authenticating = null;
+            String code = Json.readString(result, "code", "");
+            if (!code.equals("INTERNAL_ERROR") && !code.equals("SERVICE_UNAVAILABLE")) pending.remove(tag);
+            System.out.println(Json.readString(result, "message", "请求失败"));
+        } else if (!Json.readBoolean(result, "success", true)) {
+            System.out.println(Json.readString(result, "message", "请求失败，请稍后重试"));
+        } else if (type == MessageType.CHAT_HISTORY_RESP && result.has("messages")) {
+            for (JsonElement item : result.getAsJsonArray("messages")) {
+                JsonObject m = item.getAsJsonObject();
+                System.out.println(m.get("fromId").getAsString() + "  " + m.get("content").getAsString());
+            }
+        } else if (type == MessageType.FRIEND_LIST_RESP && result.has("friends")) {
+            for (JsonElement item : result.getAsJsonArray("friends")) {
+                JsonObject f = item.getAsJsonObject();
+                System.out.println(f.get("qqId").getAsString() + "  " + f.get("nickname").getAsString());
+            }
+        }
     }
 }

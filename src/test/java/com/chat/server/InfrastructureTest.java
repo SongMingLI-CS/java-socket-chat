@@ -40,7 +40,7 @@ class InfrastructureTest {
                 "应给出长度信息便于排错: " + masked);
 
         String url = ProjectConfig.mask("chat.db.url", "jdbc:mysql://localhost/x");
-        assertFalse(url.contains("******"), "非敏感项不应被脱敏");
+        assertTrue(url.contains("******"), "数据库地址不可写入日志");
         assertEquals("(未设置)", ProjectConfig.mask("chat.db.password", null));
     }
 
