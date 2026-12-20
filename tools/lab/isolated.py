@@ -49,7 +49,8 @@ def waitport(p, proc, seconds=40):
 
 
 class DB:
-    def __init__(self):
+    def __init__(self, journal=False):
+        self.journal = journal
         self.p = port()
         self.directory = Path(tempfile.mkdtemp(dir=w, prefix="mysql-case-"))
         self.data = self.directory / "data"
@@ -86,7 +87,9 @@ class DB:
             timeout=90,
         )
         if z.returncode:
-            raise RuntimeError("isolated sql failed code " + str(z.returncode) + " ")
+            number = re.search(rb"ERROR (\d+)", z.stderr)
+            label = number.group(1).decode("ascii") if number else "unknown"
+            raise RuntimeError("isolated SQL error " + label)
         return z.stdout.decode("utf-8", "replace").strip()
 
     def start(self):
@@ -98,7 +101,17 @@ class DB:
             "--log-error=" + str(self.directory / "mysqld.log"),
             "--bind-address=127.0.0.1",
             "--mysqlx=OFF",
-            "--skip-log-bin",
+            *(
+                [
+                    "--server-id=71",
+                    "--log-bin=" + str(self.directory / "changes"),
+                    "--binlog-format=ROW",
+                    "--binlog-row-image=FULL",
+                    "--gtid-mode=OFF",
+                ]
+                if self.journal
+                else ["--skip-log-bin"]
+            ),
             "--port=" + str(self.p),
             "--secure-file-priv=NULL",
             "--local-infile=OFF",
@@ -173,8 +186,8 @@ class DB:
 
 
 @contextlib.contextmanager
-def db():
-    inst = DB()
+def db(journal=False):
+    inst = DB(journal)
     try:
         yield inst.start()
     finally:

@@ -74,7 +74,13 @@ def build(args, extra=None, key="build"):
     proc = sp.run(
         cmd,
         cwd=a,
-        env={**env, **(extra or {})},
+        # Limit only the build and its forked test JVM. Otherwise each
+        # JVM can size itself for the entire machine while the lab DB is active.
+        env={
+            **env,
+            **(extra or {}),
+            "JAVA_TOOL_OPTIONS": "-Xms32m -Xmx512m -XX:ActiveProcessorCount=4",
+        },
         stdout=sp.PIPE,
         stderr=sp.STDOUT,
         timeout=1200,
