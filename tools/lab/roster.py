@@ -7,7 +7,7 @@ import traceback
 
 import flow
 from buildchat import w
-from extended import held, hold, hooked, idle, latest, lines, release
+from extended import held, hold, hooked, idle, latest, lines, release, until
 from flow import (
     accept,
     add,
@@ -216,8 +216,10 @@ def main():
             )
             z.reload()
             ready(z)
-            z.wait_for_function(
-                "probe.sent.MSG_STATUS_REQ>=2 && JSON.parse(sessionStorage.getItem('qingyu.pending.cloud')||'[]').length===1"
+            until(
+                z,
+                "probe.sent.MSG_STATUS_REQ>=2 && JSON.parse(sessionStorage.getItem('qingyu.pending.cloud')||'[]').length===1",
+                timeout_ms=10000,
             )
             assert z.evaluate(
                 "k=>JSON.parse(sessionStorage.getItem('qingyu.pending.cloud'))[0]===k",

@@ -104,12 +104,15 @@ def release(p):
     p.evaluate("probe.release()")
 
 
-def until(p, expr):
-    for i in range(100):
-        if p.evaluate(expr):
-            return
-        p.wait_for_timeout(50)
-    raise AssertionError("expected event did not arrive")
+def until(p, expr, *, timeout_ms=5000):
+    # Re-evaluating a string inside a later animation frame can violate the
+    # site's CSP. Poll these fixed test expressions from the driver instead.
+    deadline = time.monotonic() + timeout_ms / 1000
+    while not p.evaluate(expr):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(f"browser condition not met within {timeout_ms} ms")
+        p.wait_for_timeout(min(50, remaining * 1000))
 
 
 def held(p):

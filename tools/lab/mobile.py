@@ -8,7 +8,7 @@ import traceback
 
 import flow
 from buildchat import w
-from extended import PROBE, ids, latest, sql_wait
+from extended import PROBE, ids, latest, sql_wait, until
 from flow import capture, login, room, wait
 from isolated import db
 from playwright.sync_api import expect, sync_playwright
@@ -133,10 +133,10 @@ def run_case(pw, server, engine, i, sql):
         if engine in ("chrome", "msedge"):
             control = ctx.new_cdp_session(p)
             control.send("Emulation.setPageScaleFactor", {"pageScaleFactor": 1.5})
-            p.wait_for_function("visualViewport.scale > 1.4")
+            until(p, "visualViewport.scale > 1.4", timeout_ms=10000)
             assert p.input_value("#editor") == "约在下午两点吧"
             control.send("Emulation.setPageScaleFactor", {"pageScaleFactor": 1})
-            p.wait_for_function("visualViewport.scale < 1.1")
+            until(p, "visualViewport.scale < 1.1", timeout_ms=10000)
             control.send("Page.setWebLifecycleState", {"state": "frozen"})
             control.send("Page.setWebLifecycleState", {"state": "active"})
             check("Chromium visual zoom and freeze/resume simulation")

@@ -9,7 +9,7 @@ import traceback
 import flow
 from buildchat import w
 from capacity import seed
-from extended import hooked, ids, latest, sql_wait
+from extended import hooked, ids, latest, sql_wait, until
 from flow import button, capture, click, login, room, send, wait
 from isolated import db
 from playwright.sync_api import expect, sync_playwright
@@ -77,7 +77,7 @@ def run():
             expect(p.locator(".unreadLine")).to_be_in_viewport()
             capture(p, "long-gap")
             send(q, "上翻时收到的新消息")
-            p.wait_for_function("probe.stats.GROUP_CHAT===1")
+            until(p, "probe.stats.GROUP_CHAT===1", timeout_ms=12000)
             p.wait_for_timeout(720)
             window(90002, 90161)
             assert sql(read) == "0"
